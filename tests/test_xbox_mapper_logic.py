@@ -34,6 +34,35 @@ ABS = 0x1b
 PAD = ('/dev/input/event3', 'GO-Super Gamepad', 0x484b, 0x1100, KEYS, ABS)
 
 
+class KnulliPointerTests(unittest.TestCase):
+    def test_knulli_r36s_default_flips_only_left_stick(self):
+        reversed_axes = m.default_reversed_axes('standard', 0x484b, 0x1100, True)
+        events = []
+        ranges = {axis: (-1024, 1024) for axis in (m.ABS_X, m.ABS_Y, m.ABS_RX, m.ABS_RY)}
+        translator = m.Translator({}, {}, ranges, lambda *event: events.append(event),
+                                  reversed_axes=reversed_axes)
+        for axis in ranges:
+            translator.process(m.EV_ABS, axis, 1024)
+        self.assertEqual([event[2] for event in events], [-32768, -32768, 32767, 32767])
+        self.assertFalse(m.default_reversed_axes('standard', 0x484b, 0x1100, False))
+        self.assertFalse(m.default_reversed_axes('standard', 0x1234, 0x5678, True))
+        self.assertFalse(m.default_reversed_axes('rg35xxh', 0x484b, 0x1100, True))
+        with mock.patch.object(m, 'LAST_CUSTOM_REVERSED_AXES', frozenset({m.ABS_RY})):
+            self.assertEqual(m.default_reversed_axes('manual', 0x484b, 0x1100, True), {m.ABS_RY})
+        with mock.patch.object(m, 'LAST_CUSTOM_REVERSED_AXES', frozenset()):
+            self.assertFalse(m.default_reversed_axes('manual', 0x484b, 0x1100, True))
+
+    def test_reverse_only_right_stick_keep_neutral_and_axis_endpoints(self):
+        events = []
+        ranges = {axis: (-1024, 1024) for axis in (m.ABS_X, m.ABS_Y, m.ABS_RX, m.ABS_RY)}
+        translator = m.Translator({}, {}, ranges, lambda *event: events.append(event),
+                                  reversed_axes=(m.ABS_RX, m.ABS_RY))
+        for axis in ranges:
+            translator.process(m.EV_ABS, axis, 1024)
+            translator.process(m.EV_ABS, axis, 0)
+        self.assertEqual([event[2] for event in events], [32767, 0, 32767, 0, -32768, 0, -32768, 0])
+
+
 @contextlib.contextmanager
 def fixture_dir():
     if sys.platform == 'win32':

@@ -246,8 +246,53 @@ class StorageLauncherTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0)
         self.assertIn("STORAGE_LAUNCHER_REACHED", res.stdout)
         log_file = pd2_dir / 'logs/storage-session.log'
-        if log_file.exists():
-            self.assertNotIn('missing_game_files', log_file.read_text(encoding='utf-8'))
+        self.assertIn('Launcher entry (before PortMaster)', log_file.read_text(encoding='utf-8'))
+        self.assertNotIn('missing_game_files', log_file.read_text(encoding='utf-8'))
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux shell fixture')
+    def test_knulli_portmaster_probe_uses_dummy_and_preserves_controller_config(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(dir=root / '.temp') as temp:
+            control = Path(temp) / 'control.txt'
+            control.write_text(
+                '[[ "$SDL_VIDEODRIVER" == dummy && "$NO_SDL_RESOLUTION" == 1 ]] || return 1\n'
+                'CFW_NAME=knulli DEVICE_CPU=RK3326 DEVICE_NAME=R36S GPTOKEYB="/fake mapper -1"\n'
+                'get_controls() { sdl_controllerconfig=$\'first\\nsecond\'; }\n'
+                'printf "discard this log\\n"\n',
+                encoding='utf-8',
+            )
+            helper = root / 'sdcard/ports/projectdiablo2/scripts/portmaster-knulli.sh'
+            result = subprocess.run(['bash', str(helper), temp], capture_output=True, timeout=5,
+                                    env=dict(os.environ, SDL_VIDEODRIVER='kmsdrm', LD_LIBRARY_PATH=''))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, b'knulli\0RK3326\0/fake mapper -1\0first\nsecond\0\0R36S\0')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux shell fixture')
+    def test_knulli_top_level_launcher_skips_portmaster_before_storage(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(dir=root / '.temp') as temp:
+            base = Path(temp)
+            script = base / 'Project Diablo 2.sh'
+            shutil.copy2(root / 'sdcard/ports/Project Diablo 2.sh', script)
+            port = base / 'projectdiablo2'
+            game = port / 'gamedata/Diablo II/ProjectD2/Game.exe'
+            game.parent.mkdir(parents=True)
+            game.touch()
+            storage = port / 'storage-tools/storage_launcher.py'
+            storage.parent.mkdir()
+            storage.write_text('print("STORAGE_REACHED")\n', encoding='utf-8')
+            pm = base / 'PortMaster'
+            pm.mkdir()
+            (pm / 'control.txt').write_text('exit 99\n', encoding='utf-8')
+            knulli = base / 'knulli-version'
+            knulli.write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
+            knulli.chmod(0o755)
+            env = dict(os.environ, XDG_DATA_HOME=temp, PATH=temp + os.pathsep + os.environ['PATH'])
+            env.pop('PD2_EXPERIMENT_ACTIVE', None)
+            result = subprocess.run(['bash', str(script)], env=env, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b'STORAGE_REACHED', result.stdout)
+            self.assertIn('Launcher entry (before PortMaster)', (port / 'logs/storage-session.log').read_text())
 
 
 if __name__ == '__main__':

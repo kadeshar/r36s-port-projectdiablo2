@@ -5,6 +5,9 @@ import importlib.util
 import json
 from pathlib import Path
 import struct
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +49,81 @@ class DisplayTests(unittest.TestCase):
         self.assertIn('"$display_res"', desktop)
         self.assertIn('/desktop="PD2Native,$display_res"', game)
         self.assertNotIn('|| true', desktop)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux shell fixture')
+    def test_universal_display_probe_and_visible_mode_fallback(self):
+        # Run only display selection with synthetic sysfs/DT; no launcher.
+        script = (PORT / 'private-launcher.sh').read_text()
+        start = script.index('_pd2_knulli_rg35xxh()')
+        end = script.index('\ntrap pd2_port_cleanup EXIT', start)
+        selector = (script[start:end].replace('/sys/class/', './')
+                    .replace('/proc/device-tree/compatible', './compatible'))
+        scratch = ROOT / '.temp'
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+            root = Path(tmp)
+            fb = root / 'graphics/fb0/virtual_size'
+            fb.parent.mkdir(parents=True)
+            fb.write_text('640,960\n')
+            drm = root / 'drm/card0-HDMI-A-1'
+            drm.mkdir(parents=True)
+            (drm / 'modes').write_text('1280x720\n')
+            probe = root / 'sdl_resolution.aarch64'
+            for cfw, model, dt, override, command, probe_status, status, size in (
+                ('knulli', 'RG35XX-H', b'', '', 'echo "Current Display Resolution: 640x480"',
+                 'ready', 'portmaster', (640, 480)),
+                ('knulli', 'RG35XX-H', b'', '', 'echo "640 480"', 'ready', 'portmaster', (640, 480)),
+                ('knulli', 'Other model', b'', '', 'echo "640x960"', 'ready', 'portmaster', (640, 960)),
+                ('knulli', 'RG35XX-H', b'', '', 'exit 1', 'unavailable', 'fb', (640, 480)),
+                ('knulli', 'R36S', b'', '', 'trap "" TERM; exec sleep 30',
+                 'timeout', 'fb', (640, 480)),
+                ('knulli', 'Unknown', b'anbernic,rg35xx-h\0allwinner,sun50i-h700\0', '',
+                 '', 'missing', 'fb', (640, 480)),
+                ('knulli', 'Unknown', b'', '', '', 'missing', 'fb', (800, 600)),
+                ('knulli', 'Unknown', b'', '', '', 'missing', 'default', (640, 480)),
+                ('knulli', 'R36S', b'', '', 'echo 640x480', 'ready', 'portmaster', (640, 480)),
+                ('dArkOSRE', 'R36S', b'', '', 'echo 640x480', 'ready', 'portmaster', (640, 480)),
+                ('dArkOSRE', 'R36S', b'', '', 'trap "" TERM; exec sleep 30', 'timeout', 'fb', (640, 480)),
+                ('knulli', 'RG35XX-H', b'', '640x960', 'echo 640x480', 'override', 'override', (640, 960)),
+                ('knulli', 'RG35XX-H', b'', '', 'echo "garbage"', 'invalid', 'drm', (1280, 720)),
+            ):
+                with self.subTest(cfw=cfw, model=model, override=override, probe=probe_status, status=status):
+                    (root / 'compatible').write_bytes(dt)
+                    probe.unlink(missing_ok=True)
+                    if command:
+                        driver = 'kmsdrm' if cfw == 'knulli' else 'fixture'
+                        probe.write_text('#!/bin/bash\n'
+                                         f'[[ $SDL_VIDEODRIVER == {driver} && '
+                                         '$SDL_KMSDRM_REQUIRE_DRM_MASTER == 0 ]] || exit 1\n' + command + '\n')
+                        probe.chmod(0o755)
+                    (drm / 'status').write_text('connected\n' if status == 'drm' else 'disconnected\n')
+                    mode, modes = fb.parent / 'mode', fb.parent / 'modes'
+                    mode.write_text('U:640x480p-60\n')
+                    modes.write_text('U:800x600p-60\n')
+                    if size == (800, 600) or status == 'default':
+                        mode.unlink()
+                    if status == 'default':
+                        modes.unlink()
+                    result = subprocess.run(
+                        ['bash', '-c', 'CFW_NAME=$1 DEVICE_NAME=$2 _pd2_caller_display_res=$3\n'
+                         'controlfolder=.\nnow_ms() { date +%s%3N; }\n'
+                         'export SDL_VIDEODRIVER=fixture DISPLAY_WIDTH=640 DISPLAY_HEIGHT=960\n' + selector,
+                         'fixture', cfw, model, override],
+                        cwd=root, capture_output=True, text=True, check=True, timeout=6)
+                    events = [json.loads(line.removeprefix('PD2_EVENT ')) for line in result.stdout.splitlines()]
+                    self.assertEqual(events.pop(), dict(event='session_probe', phase='preflight',
+                                                       check='display_resolution', status=status,
+                                                       width=size[0], height=size[1]))
+                    probe_event, = events
+                    if probe_status != 'override':
+                        duration = probe_event.pop('duration_ms')
+                        self.assertGreaterEqual(duration, 0)
+                        if probe_status == 'timeout':
+                            self.assertGreaterEqual(duration, 2000)
+                        elif probe_status == 'missing':
+                            self.assertEqual(duration, 0)
+                    self.assertEqual(probe_event, dict(event='session_probe', phase='preflight',
+                                                       check='display_portmaster', status=probe_status))
 
     def test_bundled_companion_is_pinned_x86_and_not_imported_asset(self):
         layout_spec = importlib.util.spec_from_file_location('pd2_layout', PORT / 'scripts/layout.py')

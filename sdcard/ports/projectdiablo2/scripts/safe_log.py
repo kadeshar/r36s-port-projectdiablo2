@@ -39,16 +39,21 @@ MAX_COUNT = (1 << 63) - 1
 PREFIX = "PD2_EVENT "
 SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z", re.ASCII)
 LOG_RE = re.compile(r"pd2-session-([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.jsonl\Z", re.ASCII)
-VERSION_RE = re.compile(r"v?[0-9]{1,6}(?:[._][0-9]{1,6}){0,4}(?:[-+](?:alpha|beta|rc|dev|release|git)[0-9]{0,6})?\Z", re.ASCII)
+VERSION_RE = re.compile(r"v?[0-9]{1,6}(?:[._][0-9]{1,6}){0,4}(?:[-+](?:alpha|beta|rc|dev|release|git)[0-9]{0,6}|-test\.[0-9]{1,6})?\Z", re.ASCII)
 LIB_RE = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\.so(?:\.[0-9]{1,6}){0,5}|[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\.dll)\Z", re.ASCII)
 PHASES = frozenset(("preflight", "runtime", "launch", "game", "shutdown", "export"))
 REASONS = frozenset(("missing_library", "fault", "timeout", "signal", "nonzero_exit", "logger_failure", "unsupported_runtime", "invalid_layout", "insufficient_space", "insufficient_ram", "invalid_profile", "missing_drm_device", "missing_uinput", "display_conflict", "namespace_unavailable", "compositor_failed", "compositor_timeout", "prefix_incomplete", "vc_install_failed", "namespace_isolation_required", "run_isolation_failed", "alias_setup_failed", "tmp_isolation_failed", "volatile_work_failed", "seatd_failed", "seatd_timeout", "x11_probe_failed", "runtime_tool_missing", "namespace_cleanup_failed", "graphics_provider_missing", "graphics_provider_invalid", "egl_init_failed", "gbm_init_failed", "gl_context_failed", "sdl_init_failed", "compositor_module_failed", "driver_access_denied", "x11_socket_failed", "xwayland_exec_failed", "xwayland_start_failed", "xwayland_font_failed", "xauth_prepare_failed"))
 MACHINES = frozenset(("armv7l", "aarch64", "x86_64", "i386", "i686", "unknown"))
+REASONS |= frozenset(('portmaster_missing', 'portmaster_timeout', 'seat_vt_failed', 'seat_session_failed', 'drm_master_failed', 'drm_kms_failed'))
 STAGES = frozenset(('namespace_setup', 'namespace_ready', 'volatile_work_prepare', 'volatile_work_ready', 'library_probe', 'seatd_start', 'seatd_ready', 'weston_start', 'x11_probe', 'x11_ready', 'menu_selected'))
 GRAPHICS_ROLES = frozenset(('sdl', 'egl', 'gles', 'gbm', 'drm'))
 GRAPHICS_ARCHES = frozenset(('aarch64', 'armhf'))
 GRAPHICS_STATUSES = frozenset(('ready', 'missing', 'invalid', 'probe_failed'))
 COMPOSITOR_NOTES = frozenset(('drm_module', 'gl_module', 'shell_module', 'xwayland_module', 'egl_ready', 'gl_ready', 'output_ready', 'root_service', 'xserver_listening', 'xwayland_spawn', 'xwayland_restart', 'xwayland_crash', 'xwayland_software_fallback', 'xwayland_keymap_fallback'))
+COMPOSITOR_NOTES |= frozenset(('drm_initializing', 'drm_opened', 'seat_client_opened', 'seat_active', 'gbm_compat'))
+GBM_LOADER_SYMBOLS = frozenset(('gbm_bo_get_fd_for_plane', 'gbm_bo_get_handle_for_plane',
+    'gbm_bo_get_modifier', 'gbm_bo_get_offset', 'gbm_bo_get_plane_count',
+    'gbm_bo_get_stride_for_plane', 'gbm_surface_create_with_modifiers'))
 X11_STATUSES = frozenset(('ready', 'missing', 'denied', 'invalid', 'io_error', 'refused', 'connect_timeout', 'reply_timeout', 'disconnected', 'setup_rejected', 'auth_rejected', 'auth_required', 'auth_missing', 'invalid_reply'))
 COMMON = frozenset(("phase", "profile", "port_version", "runtime_version", "machine"))
 FREQUENCY_RANGES = {'cpu_freq_khz': 10_000_000, 'cpu_max_freq_khz': 10_000_000, 'gpu_freq_hz': 10_000_000_000, 'gpu_max_freq_hz': 10_000_000_000}
@@ -68,8 +73,12 @@ FIELDS = {
     "runtime_stage": COMMON | {"event", "stage", "elapsed_ms"},
     "graphics_probe": COMMON | {"event", "role", "arch", "status"},
     "compositor_note": COMMON | {"event", "note"},
+    "drm_selection": frozenset(('event', 'phase', 'card', 'stack')),
+    "portmaster_probe": frozenset(('event', 'phase', 'status')),
+    "module_loader_error": frozenset(('event', 'phase', 'kind', 'family', 'symbol')),
+    "audio_gain_failure": frozenset(('event', 'phase', 'stage')),
     "x11_probe": frozenset(('event', 'phase', 'check', 'status', 'duration_ms', 'mode', 'owner')),
-    "session_probe": frozenset(('event', 'phase', 'check', 'status', 'count', 'detail', 'alsa_rc', 'arch', 'node', 'device_kind', 'device_major', 'device_minor', 'syscall_rc', 'fd', 'request', 'width', 'height')),
+    "session_probe": frozenset(('event', 'phase', 'check', 'status', 'count', 'detail', 'alsa_rc', 'arch', 'node', 'device_kind', 'device_major', 'device_minor', 'syscall_rc', 'fd', 'request', 'width', 'height', 'level', 'duration_ms')),
     "metrics": COMMON | METRICS | {"event", "game_scope"},
     "setup_stage": frozenset(('event','phase','stage','status','elapsed_ms')),
     "render_sample": frozenset(('event','backend','frames','duration_ms','width','height')),
@@ -175,7 +184,12 @@ def validate_event(value, allow_summary=False):
             'xinput_buttons': ('changed', 'unchanged', 'unavailable'),
             'xinput_axes': ('changed', 'unchanged', 'unavailable'),
             'controller_mapper': ('ready', 'missing', 'denied', 'invalid', 'fallback'),
-            'mapper_layout': ('standard', 'retrogame', 'rg35xxh', 'deeplay', 'manual'),
+             'mapper_layout': ('standard', 'retrogame', 'rg35xxh', 'deeplay', 'manual'),
+             'pointer_axes': ('inverted', 'calibrated', 'knulli_r36s_left'),
+             'audio_session_gain': ('observed', 'synced', 'changed', 'closing', 'muted', 'unavailable'),
+             'audio_gain_profile': ('r36s', 'rg35xxh'),
+             'audio_gain_source': ('wpctl', 'pactl', 'unavailable'),
+             'audio_firmware_probe': ('ready', 'no_socket', 'plugin_missing', 'sink_unavailable', 'probe_failed', 'probe_timeout'),
             'render_resolution': ('640x480', '800x600', '1024x768', 'native'),
             'audio_metrics': ('ready', 'unavailable'),
             'audio_metrics_capture': ('ready', 'playback_observed', 'sustained_playback', 'no_playback', 'partial_coverage', 'capture_limit', 'data_lost', 'no_stream', 'invalid_capture', 'unavailable'),
@@ -224,6 +238,7 @@ def validate_event(value, allow_summary=False):
             'audio_alsa_endpoint': ('render_seen', 'capture_only', 'not_observed'),
             'audio_test': ('invalid',),
             'loot_filter': ('selected', 'default', 'missing', 'unavailable'),
+            'display_portmaster': ('ready', 'timeout', 'invalid', 'missing', 'unavailable', 'not_knulli', 'override'),
             'display_resolution': ('portmaster', 'drm', 'fb', 'override', 'default', 'applied'),
         }
         for stage in ('default', 'plughw', 'control', 'cards', 'devices', 'stream', 'params'):
@@ -296,7 +311,16 @@ def validate_event(value, allow_summary=False):
             fields.update(('width', 'height'))
             if not _integer(value.get('width'), 320, 3840) or not _integer(value.get('height'), 240, 2160):
                 return None
+        if check == 'display_portmaster' and status not in ('not_knulli', 'override'):
+            fields.add('duration_ms')
+            if not _integer(value.get('duration_ms'), 0, 36000000):
+                return None
+        if check == 'audio_session_gain' and status in ('observed', 'synced', 'changed', 'closing'):
+            fields.add('level')
+            if not _integer(value.get('level'), 0, 100):
+                return None
         phases = (('preflight', 'launch') if check in ('native_cast', 'loot_filter', 'display_resolution') else
+                  ('preflight',) if check == 'display_portmaster' else
                   ('launch', 'shutdown') if check == 'audio_output' else ('launch',))
         if value.get('phase') not in phases or set(value) != fields:
             return None
@@ -336,6 +360,27 @@ def validate_event(value, allow_summary=False):
                 return None
     if event == "compositor_note" and (type(value.get('note')) is not str or value['note'] not in COMPOSITOR_NOTES):
         return None
+    if event == 'drm_selection':
+        if set(value) != FIELDS[event] or value['phase'] != 'runtime' or value['stack'] != 'native_gbm' or not _integer(value['card'], 0, 999):
+            return None
+    if event == 'portmaster_probe':
+        if set(value) != FIELDS[event] or value['phase'] != 'preflight' or value['status'] not in ('starting', 'ready'):
+            return None
+    if event == 'module_loader_error':
+        if set(value) - {'symbol'} != FIELDS[event] - {'symbol'} or value['phase'] != 'runtime':
+            return None
+        if value['kind'] not in ('undefined_symbol', 'version_mismatch') or value['family'] not in ('gbm', 'egl', 'drm', 'udev', 'wl', 'libinput', 'libseat', 'other'):
+            return None
+        if value['kind'] == 'version_mismatch' and value['family'] != 'other':
+            return None
+        if 'symbol' in value and (value['kind'] != 'undefined_symbol' or value['family'] != 'gbm' or
+                                  type(value['symbol']) is not str or value['symbol'] not in GBM_LOADER_SYMBOLS):
+            return None
+    if event == 'audio_gain_failure':
+        if set(value) != FIELDS[event] or value['phase'] != 'launch' or value['stage'] not in (
+            'pcm_selection', 'alsa_load', 'softvol_open', 'control_open', 'control_write', 'config_publish',
+        ):
+            return None
     if event == "runtime_stage" and (type(value.get("stage")) is not str or value["stage"] not in STAGES):
         return None
     if event == "phase" and "phase" not in value:

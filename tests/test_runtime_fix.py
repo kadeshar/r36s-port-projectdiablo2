@@ -15,7 +15,7 @@ class RuntimeFixTests(unittest.TestCase):
    self.assertIsNotNone(logger.validate_event({'event':'runtime_error','phase':'runtime','reason':reason}))
  def test_seatd_invocation_matches_pinned_binary_help(self):
   source=(SCRIPTS/'weston-session.sh').read_text()
-  command=next(l for l in source.splitlines() if '"$W/seatd"' in l)
+  command=next(l for l in source.replace('\\\n','').splitlines() if '"$W/seatd"' in l)
   self.assertNotIn(' -s ',command);self.assertIn(' -g "$group"',command);self.assertIn('LD_PRELOAD="$preload"',command)
   self.assertIn('SEATD_SOCK=/run/seatd.sock',source)
   p=ROOT/'.inspection/seatd/seatd'

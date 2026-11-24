@@ -248,11 +248,12 @@ def choose_pad(devices, mode=None):
 
 LAST_CUSTOM_AXIS_MAP = None
 LAST_CUSTOM_HAS_HAT_AXES = False
+LAST_CUSTOM_REVERSED_AXES = frozenset()
 
 
 def load_custom_config(path):
     """Load user calibrated layout from custom_pad.json."""
-    global LAST_CUSTOM_AXIS_MAP, LAST_CUSTOM_HAS_HAT_AXES
+    global LAST_CUSTOM_AXIS_MAP, LAST_CUSTOM_HAS_HAT_AXES, LAST_CUSTOM_REVERSED_AXES
     try:
         with open(path, 'r', encoding='utf-8') as f:
             data = json.load(f)
@@ -268,6 +269,11 @@ def load_custom_config(path):
             axis_map = {ABS_X: ABS_X, ABS_Y: ABS_Y, ABS_RX: ABS_RX, ABS_RY: ABS_RY}
         LAST_CUSTOM_AXIS_MAP = axis_map
         LAST_CUSTOM_HAS_HAT_AXES = bool(data.get('has_hat_axes', False))
+        reversed_axes = data.get('reversed_axes', [])
+        LAST_CUSTOM_REVERSED_AXES = frozenset(
+            code for code in reversed_axes if type(code) is int and
+            axis_map.get(code) in (ABS_X, ABS_Y, ABS_RX, ABS_RY)
+        ) if isinstance(reversed_axes, list) else frozenset()
         if keys:
             return keys, triggers, 'manual'
     except Exception:
@@ -562,10 +568,12 @@ class ButtonObserver:
 
 class Translator:
     """Translate events without retaining or logging raw physical input."""
-    def __init__(self, keys, triggers, ranges, emit, axis_map=None, has_hat_axes=False):
+    def __init__(self, keys, triggers, ranges, emit, axis_map=None, has_hat_axes=False,
+                 reversed_axes=()):
         self.keys, self.triggers, self.ranges, self.emit = keys, triggers, ranges, emit
         self.axis_map = axis_map
         self.has_hat_axes = has_hat_axes
+        self.reversed_axes = frozenset(reversed_axes)
         self.hat = dict(UP=False, DOWN=False, LEFT=False, RIGHT=False)
         self.last_axes = {}
         self.pending_sync = False
@@ -579,6 +587,8 @@ class Translator:
                     ABS_RY if (code == ABS_RZ and code not in self.triggers) else code)
             if target_axis in AXES:
                 scaled = scale(target_axis, value, *self.ranges[code])
+                if code in self.reversed_axes and target_axis in (ABS_X, ABS_Y, ABS_RX, ABS_RY):
+                    scaled = -32768 if scaled == 32767 else (32767 if scaled == -32768 else -scaled)
                 last = self.last_axes.get(target_axis)
                 should_emit = False
                 if last is None:
@@ -643,6 +653,16 @@ def snapshot(fd, translator):
     return keys
 
 
+def default_reversed_axes(layout, vid, pid, knulli_r36s):
+    # Hardware-confirmed calibration: only the left stick is reversed on
+    # Knulli's built-in R36S GO-Super pad. Manual always takes precedence.
+    if layout == 'manual':
+        return LAST_CUSTOM_REVERSED_AXES
+    if knulli_r36s and layout == 'standard' and (vid, pid) == (0x484b, 0x1100):
+        return (ABS_X, ABS_Y)
+    return ()
+
+
 def main():
     pfd = ufd = None
     stop = False
@@ -686,7 +706,11 @@ def main():
             write_exact(ufd, EVENT.pack(0, 0, kind, code, value))
 
         has_hat_axes = bool(bits_set(pad[5], ABS_HAT0X, ABS_HAT0Y) or (layout == 'rg35xxh') or LAST_CUSTOM_HAS_HAT_AXES)
-        translator = Translator(keys, triggers, ranges, emit, axis_map=axis_map, has_hat_axes=has_hat_axes)
+        reversed_axes = default_reversed_axes(
+            layout, pad[2], pad[3], os.environ.get('PD2_KNULLI_R36S') == '1',
+        )
+        translator = Translator(keys, triggers, ranges, emit, axis_map=axis_map,
+                                has_hat_axes=has_hat_axes, reversed_axes=reversed_axes)
         initial_keys = snapshot(pfd, translator)
         observer = None
         if os.environ.get('PD2_CONTROLLER_TEST') == '1' and os.environ.get('PD2_WORK'):
@@ -695,6 +719,8 @@ def main():
                                        if initial_keys & (1 << code)))
         probe_event('ready')
         probe_event(layout, 'mapper_layout')
+        if reversed_axes:
+            probe_event('calibrated' if layout == 'manual' else 'knulli_r36s_left', 'pointer_axes')
 
         dropped = False
         held_physical = {c for c in range(KEY_MAX + 1) if initial_keys & (1 << c)}

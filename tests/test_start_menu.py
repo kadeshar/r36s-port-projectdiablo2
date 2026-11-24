@@ -782,15 +782,17 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(menu.calib_axis_map[1], 1)
         self.assertIsNone(menu.calib_held_code)
 
-        # Test hold safety auto-advance (stuck axis > 2.0s)
-        menu.handle_calibration_event(3, 3, -1800, pad=fake_pad)
+        # A real left press may be positive on a reversed axis. Preserve
+        # that polarity even when the safety timer records the binding.
+        menu.handle_calibration_event(3, 3, 1800, pad=fake_pad)
         self.assertEqual(menu.calib_held_code, 3)
-        fake_pad.axis_val.return_value = -1800  # remains deflected
+        fake_pad.axis_val.return_value = 1800  # remains deflected
         menu.calib_held_start = m.time.monotonic() - 2.5
         menu.tick_calibration(pad=fake_pad)
         # Must auto-advance to RS_Y instead of freezing!
         self.assertEqual(m.CALIB_TARGETS[menu.calib_step][0], 'RS_Y')
         self.assertEqual(menu.calib_axis_map[3], 3)
+        self.assertEqual(menu.calib_reversed_axes, {3})
         self.assertIsNone(menu.calib_held_code)
 
     def test_calibration_default_stick_axis_map(self):

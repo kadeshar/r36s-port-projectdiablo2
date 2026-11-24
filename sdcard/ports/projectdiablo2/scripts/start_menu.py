@@ -222,6 +222,7 @@ class Menu:
         self.calib_keys = {}
         self.calib_triggers = {}
         self.calib_axis_map = {}
+        self.calib_reversed_axes = set()
         self.calib_axis_centers = {}
         self.calib_has_hat_axes = False
         self.calib_held_code = None
@@ -389,6 +390,7 @@ class Menu:
         self.calib_keys = {}
         self.calib_triggers = {}
         self.calib_axis_map = {}
+        self.calib_reversed_axes = set()
         self.calib_axis_centers = {}
         self.calib_held_code = None
         self.calib_held_kind = None
@@ -533,11 +535,21 @@ class Menu:
                         self.calib_held_code = code
                         self.calib_held_kind = 3
                         self.calib_held_peak = delta
+                        # Each stick prompt asks for the negative direction
+                        # (left/up). A positive physical delta needs flipping.
+                        if value > center:
+                            self.calib_reversed_axes.add(code)
+                        else:
+                            self.calib_reversed_axes.discard(code)
                         self.calib_held_start = now
                         self.calib_needs_repaint = True
                 elif self.calib_held_kind == 3 and self.calib_held_code == code:
                     if delta > getattr(self, 'calib_held_peak', 0):
                         self.calib_held_peak = delta
+                        if value > center:
+                            self.calib_reversed_axes.add(code)
+                        else:
+                            self.calib_reversed_axes.discard(code)
                     peak = getattr(self, 'calib_held_peak', delta)
                     if delta <= release_thresh or delta <= int(peak * 0.35):
                         self.record_calibration_stick(target_key, code, pad=pad)
@@ -593,6 +605,7 @@ class Menu:
             'keys': {str(c): k for c, k in self.calib_keys.items()},
             'triggers': {str(c): t for c, t in self.calib_triggers.items()},
             'axis_map': axis_map,
+            'reversed_axes': sorted(self.calib_reversed_axes.intersection(self.calib_axis_map)),
             'has_hat_axes': getattr(self, 'calib_has_hat_axes', False),
         }
         save_custom_pad(bindings)

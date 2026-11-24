@@ -646,7 +646,8 @@ class TimingStageTests(unittest.TestCase):
 
     def test_display_resolution_probe_bounds(self):
         for phase, status in (('preflight', 'portmaster'), ('preflight', 'drm'), ('preflight', 'fb'),
-                              ('preflight', 'override'), ('preflight', 'default'), ('launch', 'applied')):
+                              ('preflight', 'override'), ('preflight', 'default'),
+                              ('launch', 'applied')):
             ev = dict(event='session_probe', phase=phase, check='display_resolution',
                       status=status, width=1280, height=720)
             self.assertEqual(safe_log.validate_event(ev), ev)
@@ -658,6 +659,17 @@ class TimingStageTests(unittest.TestCase):
             ev.update(bad)
             self.assertIsNone(safe_log.validate_event(ev))
 
+    def test_portmaster_display_probe_is_preflight_only(self):
+        event = dict(event='session_probe', phase='preflight', check='display_portmaster',
+                     status='timeout', duration_ms=3000)
+        self.assertEqual(safe_log.validate_event(event), event)
+        self.assertIsNone(safe_log.validate_event(dict(event, phase='launch')))
+        self.assertIsNone(safe_log.validate_event(dict(event, status='/unexpected/path')))
+        self.assertIsNone(safe_log.validate_event(dict(event, duration_ms=-1)))
+        skipped = {k: v for k, v in event.items() if k != 'duration_ms'}
+        self.assertIsNone(safe_log.validate_event(skipped))
+        skipped['status'] = 'not_knulli'
+        self.assertEqual(safe_log.validate_event(skipped), skipped)
 
 if __name__ == "__main__":
     unittest.main()

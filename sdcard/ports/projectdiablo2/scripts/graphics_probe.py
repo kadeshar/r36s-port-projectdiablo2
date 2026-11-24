@@ -9,9 +9,14 @@ CANDIDATES={
  'egl':('libEGL.so','libEGL.so.1'),
  'gles':('libGLESv2.so.2','libGLESv2.so'),
  'gbm':('libgbm.so.1','libgbm.so'),
- 'drm':('libdrm.so','libdrm.so.2','libdrm.so.1'),
+  'drm':('libdrm.so','libdrm.so.2','libdrm.so.1'),
 }
 ARCH={'aarch64':(2,183),'armhf':(1,40)}
+# Static dependencies of the bundled DRM/GL modules. Never export a raw
+# dlerror, absolute path, or unknown library/symbol from compositor output.
+MODULE_LIBS=frozenset(('libEGL.so','libgbm.so.1','libdrm.so.2','libudev.so.1',
+ 'libseat.so.1','libinput.so.10','libwayland-client.so.0','libwayland-server.so.0',
+ 'libpixman-1.so.0','libweston-14.so.0'))
 def event(role,arch,status):
  print('PD2_EVENT '+json.dumps({'event':'graphics_probe','role':role,'arch':arch,'status':status},separators=(',',':')),file=sys.stderr,flush=True)
 def valid_native(path,arch,weston):
@@ -45,16 +50,35 @@ def resolve(weston,role,arch,search,runner=subprocess.run):
   invalid=True
  return None,('invalid' if invalid else 'probe_failed' if failed else 'missing')
 
+def select_drm_card(dev=pathlib.Path('/dev/dri'),sysfs=pathlib.Path('/sys/class/drm')):
+ # Ignore render-only nodes when a real primary node drives a connected output.
+ cards=[]
+ for path in dev.glob('card*'):
+  if re.fullmatch(r'card(0|[1-9][0-9]{0,2})',path.name) and path.is_char_device():
+   cards.append(path.name)
+ cards.sort(key=lambda card:int(card[4:]))
+ for card in cards:
+  for connector in sysfs.glob(card+'-*/status'):
+   try:
+    if connector.read_text(encoding='ascii').strip()=='connected':return card
+   except (OSError,UnicodeError):continue
+ return cards[0] if cards else None
+
 def classify(text):
- from safe_log import parse_line,validate_event
+ from safe_log import GBM_LOADER_SYMBOLS,parse_line
  # Existing narrow loader/fault patterns; never accept incoming PD2_EVENT text.
  if not text.startswith('PD2_EVENT '):
   value=parse_line(text)
   if value:return value
  line=re.sub(r'^\[[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\]\s*','',text.rstrip('\r\n'))
+ if line.startswith('PD2_EVENT '):return None
  note=None
  for module,label in [('drm-backend.so','drm_module'),('gl-renderer.so','gl_module'),('kiosk-shell.so','shell_module'),('xwayland.so','xwayland_module')]:
   if re.fullmatch(r"Loading module '[^\r\n]{1,512}/"+re.escape(module)+r"'",line):note=label
+ if line=='initializing drm backend':note='drm_initializing'
+ if line=='libseat: session control granted':note='seat_active'
+ if re.fullmatch(r'using /dev/dri/card[0-9]{1,3}',line):note='drm_opened'
+ if re.fullmatch(r'\[[^\r\n]{1,96}:[0-9]{1,6}\] Opened client [0-9]{1,10} on seat0',line):note='seat_client_opened'
  if re.fullmatch(r'EGL version: [0-9]+\.[0-9]+[^\r\n]{0,128}',line):note='egl_ready'
  if re.fullmatch(r'GL version: [^\r\n]{1,128}',line):note='gl_ready'
  if re.fullmatch(r'Output .{1,128} enabled with head\(s\) .{1,128}',line):note='output_ready'
@@ -72,10 +96,30 @@ def classify(text):
  if re.fullmatch(r'exec of .{1,512} failed: .{1,128}',line):
   return {'event':'runtime_error','phase':'runtime','reason':'xwayland_exec_failed'}
  # Timestamp-prefixed loader errors must also be categorized, without echo.
- if not line.startswith('PD2_EVENT '):
-  value=parse_line(line)
-  if value:return value
+ value=parse_line(line)
+ if value:return value
+ if line.startswith(('Failed to load module: ', 'Failed to lookup init function: ')):
+  detail=line.split(': ',1)[1]
+  missing=re.fullmatch(r'([^/: ]{1,96}): cannot open shared object file: (?:No such file or directory|Permission denied)',detail)
+  if missing and missing[1] in MODULE_LIBS:
+   return {'event':'runtime_error','phase':'runtime','reason':'missing_library','library':missing[1]}
+  symbol=re.search(r': undefined symbol: ([A-Za-z_][A-Za-z0-9_]{0,95})(?:, version [^\r\n]{1,64})?$',detail)
+  if symbol:
+   family=next((prefix.rstrip('_') for prefix in ('gbm_', 'egl', 'drm', 'udev_', 'wl_', 'libinput_', 'libseat_') if symbol[1].startswith(prefix)),'other')
+   value={'event':'module_loader_error','phase':'runtime','kind':'undefined_symbol','family':family}
+   if symbol[1] in GBM_LOADER_SYMBOLS:value['symbol']=symbol[1]
+   return value
+  if re.search(r"\bversion [`'][^'\r\n]{1,64}' not found\b",detail):
+   return {'event':'module_loader_error','phase':'runtime','kind':'version_mismatch','family':'other'}
  low=line.lower()
+ if re.match(r'^(?:\[[^\r\n]{1,96}:[0-9]{1,6}\] )?could not (?:open (?:target tty|tty0|terminal|vt for client)|activate vt|set (?:vt mode|kd graphics mode)|retrieve vt state|determine vt for client)\b',low):
+  return {'event':'runtime_error','phase':'runtime','reason':'seat_vt_failed'}
+ if re.match(r'^(?:\[[^\r\n]{1,96}:[0-9]{1,6}\] )?could not make device fd drm master:',low):
+  return {'event':'runtime_error','phase':'runtime','reason':'drm_master_failed'}
+ if low.startswith(('libseat: could not open seat','libseat: could not register connection','libseat: dispatch failed','failed to get a seat')):
+  return {'event':'runtime_error','phase':'runtime','reason':'seat_session_failed'}
+ if low in ('no drm device found','failed to get drmmoderes','drmmodegetresources failed','failed to initialize kms') or low.startswith('error: could not open drm device') or re.fullmatch(r"error: drm device '.{1,512}' is not a kms device\.",low):
+  return {'event':'runtime_error','phase':'runtime','reason':'drm_kms_failed'}
  for phrase,reason in [('failed to initialize egl','egl_init_failed'),('failed to create gbm device','gbm_init_failed'),('failed to create gl context','gl_context_failed'),('failed to create gles context','gl_context_failed'),('could not initialize sdl','sdl_init_failed'),('sdl_createwindow failed','sdl_init_failed'),('failed to load module','compositor_module_failed')]:
   if phrase in low:return {'event':'runtime_error','phase':'runtime','reason':reason}
  if 'permission denied' in low and any(word in low for word in ('drm','mali','/dev/fb')):
@@ -98,6 +142,10 @@ def stream(source,sink):
 def main():
  if sys.argv[1:]==['--stream']:
   stream(sys.stdin.buffer,sys.stdout);return 0
+ if sys.argv[1:]==['--drm-card']:
+  card=select_drm_card()
+  if card:print(card);return 0
+  return 1
  parser=argparse.ArgumentParser()
  parser.add_argument('--weston',required=True);parser.add_argument('--role',choices=tuple(CANDIDATES),required=True)
  parser.add_argument('--arch',choices=tuple(ARCH),required=True);parser.add_argument('--search',default='')

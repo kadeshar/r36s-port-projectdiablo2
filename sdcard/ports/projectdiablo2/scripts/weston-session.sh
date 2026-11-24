@@ -46,7 +46,7 @@ pd2_run_user() {
 cleanup() {
  local rc=$?;trap - EXIT INT TERM
  stop_pid "$app_pid"
- for record in metrics.pid compositor-metrics.pid mapper-metrics.pid fps.pid game.pid mapper.pid osk.pid; do
+ for record in metrics.pid compositor-metrics.pid mapper-metrics.pid fps.pid game.pid mapper.pid osk.pid audio-volume.pid; do
    pid=
    [[ -f "${PD2_RUN}/$record" && ! -L "${PD2_RUN}/$record" ]] && read -r pid < "${PD2_RUN}/$record"
    if [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 && $(ps -o pgid= -p "$pid" | tr -d ' ') == "$pid" ]]; then stop_pid "$pid" 1;fi
@@ -65,12 +65,13 @@ cleanup() {
    [[ -c "$tty" ]] && { printf '\033c' > "$tty"; } 2>/dev/null || true
   done
  fi
- # Let the compositor-only classifier drain EOF; it lives outside Weston group.
+ stop_pid "$seat_pid"
+ exec 5>&-
+ # Let the seatd/Weston classifier drain EOF outside the Weston group.
  if [[ -n "$compositor_log_pid" ]];then
   for ((i=0;i<20;i++));do kill -0 "$compositor_log_pid" 2>/dev/null || break;sleep 0.1;done
   stop_pid "$compositor_log_pid"
  fi
- stop_pid "$seat_pid"
  cd / || true
  [[ "$work_mounted" == 1 ]] && umount "$PD2_WORK" 2>/dev/null
  [[ -n "$orig_swappiness" && -w /proc/sys/vm/swappiness ]] && echo "$orig_swappiness" > /proc/sys/vm/swappiness 2>/dev/null || true
@@ -90,17 +91,20 @@ if [[ -f /tmp/.X0-lock ]]; then
 fi
 # Avoid abstract X11 socket clashes with another live desktop too.
 [[ ! -e /tmp/.X11-unix/X0 && ! -e /tmp/.X0-lock ]] || { error display_conflict; exit 2; }
-# Ensure DRM device node exists (PortMaster / Westonpack compatibility for non-KMS/fbdev kernels)
-if [[ ! -c /dev/dri/card0 ]]; then
- if [[ -c /dev/dri/card1 ]]; then
-  ln -sf /dev/dri/card1 /dev/dri/card0 2>/dev/null || true
- else
-  mkdir -p /dev/dri 2>/dev/null || true
-  mknod /dev/dri/card0 c 226 0 2>/dev/null || true
+compositor_stack="${PD2_COMPOSITOR_STACK:-crusty}"
+if [[ "$compositor_stack" != native_gbm ]]; then
+ # Legacy Westonpack can emulate KMS for fbdev kernels.
+ if [[ ! -c /dev/dri/card0 ]]; then
+  if [[ -c /dev/dri/card1 ]]; then
+   ln -sf /dev/dri/card1 /dev/dri/card0 2>/dev/null || true
+  else
+   mkdir -p /dev/dri 2>/dev/null || true
+   mknod /dev/dri/card0 c 226 0 2>/dev/null || true
+  fi
  fi
+ chmod 666 /dev/dri/card* 2>/dev/null || true
+ [[ -c /dev/dri/card0 || -c /dev/dri/card1 ]] || { error missing_drm_device; exit 2; }
 fi
-chmod 666 /dev/dri/card* 2>/dev/null || true
-[[ -c /dev/dri/card0 || -c /dev/dri/card1 ]] || { error missing_drm_device; exit 2; }
 # Ensure uinput device node exists
 if [[ ! -e /dev/uinput ]]; then
  if [[ -e /dev/input/uinput ]]; then
@@ -156,13 +160,54 @@ printf '#!/bin/bash\nexport LD_PRELOAD=\nexec "%s/bin/Xwayland" "$@" -auth "%s/x
 chmod 700 "$R/bin/Xwayland";chown "$uid:$gid" "$R/bin/Xwayland"
 export PATH="$R/bin:$W/bin:$PATH"
 export DISPLAY=:0 WAYLAND_DISPLAY=wayland-pd2
-native_search="$W/lib_aarch64:${PD2_HOST_NATIVE_LIBS:-}"
-# Resolve REAL native providers before putting Crusty EGL/GBM proxies in LD path.
-CRUSTY_LIBSDL=$(python3 -B "$PD2_PORT/scripts/graphics_probe.py" --weston "$W" --role sdl --arch aarch64 --search "$native_search") || { error graphics_provider_missing;exit 2; }
-CRUSTY_LIBEGL=$(python3 -B "$PD2_PORT/scripts/graphics_probe.py" --weston "$W" --role egl --arch aarch64 --search "$native_search") || { error graphics_provider_missing;exit 2; }
-export CRUSTY_LIBSDL CRUSTY_LIBEGL
-if CRUSTY_LIBGBM=$(python3 -B "$PD2_PORT/scripts/graphics_probe.py" --weston "$W" --role gbm --arch aarch64 --search "$native_search");then export CRUSTY_LIBGBM;else unset CRUSTY_LIBGBM;fi
-if CRUSTY_LIBDRM=$(python3 -B "$PD2_PORT/scripts/graphics_probe.py" --weston "$W" --role drm --arch aarch64 --search "$native_search");then export CRUSTY_LIBDRM;else unset CRUSTY_LIBDRM;fi
+native_search="$W/lib_aarch64${PD2_HOST_NATIVE_LIBS:+:$PD2_HOST_NATIVE_LIBS}"
+graphics_provider() {
+ python3 -B "$PD2_PORT/scripts/graphics_probe.py" --weston "$W" --role "$1" --arch aarch64 --search "$native_search"
+}
+seat_level=error
+weston_args=(-B drm --drm-device card0 --renderer=gl)
+backendlib="$W/lib_aarch64/graphics/crusty_gbm"
+backend_path="$backendlib:$W/lib_aarch64"
+preload="$W/lib_aarch64/graphics/crusty_gbm/libcrusty.so"
+weston_extra_preload=
+weston_env=()
+if [[ "$compositor_stack" == native_gbm ]]; then
+ # Knulli RK3326 ships native DRM and Mali GBM. Avoid Crusty's synthetic
+ # DRM/SDL backend for both Weston and the daemon opening its DRM device.
+ drm_card=$(python3 -B "$PD2_PORT/scripts/graphics_probe.py" --drm-card) || { error missing_drm_device; exit 2; }
+ [[ "$drm_card" =~ ^card(0|[1-9][0-9]{0,2})$ ]] || { error missing_drm_device; exit 2; }
+ printf 'PD2_EVENT {"event":"drm_selection","phase":"runtime","card":%s,"stack":"native_gbm"}\n' "${drm_card#card}"
+ weston_args=(-B drm --drm-device "$drm_card" --renderer=gl)
+ native_search="${PD2_HOST_NATIVE_LIBS:-}"
+ native_egl=$(graphics_provider egl) && native_gbm=$(graphics_provider gbm) &&
+  native_gles=$(graphics_provider gles) &&
+  preload=$(graphics_provider drm) || { error graphics_provider_missing; exit 2; }
+ # Westonpack's DRM and GL modules link against the unversioned libEGL.so.
+ # Firmware may ship only libEGL.so.1. Alias the validated host providers
+ # under the exact ELF dependency names, privately and for Weston only.
+ native_aliases="$R/native-gbm"
+ mkdir -m700 "$native_aliases" &&
+  ln -s -- "$native_egl" "$native_aliases/libEGL.so" &&
+  ln -s -- "$native_gbm" "$native_aliases/libgbm.so.1" &&
+  ln -s -- "$native_gles" "$native_aliases/libGLESv2.so" || { error graphics_provider_invalid; exit 2; }
+ backend_path="$native_aliases:$W/lib_aarch64${native_search:+:$native_search}"
+ # The firmware's old Mali GBM lacks newer entry points Weston imports.
+ # The bundled GBM fix adds single-plane compatibility, not synthetic
+ # DRM. Let real GBM symbols take precedence. seatd needs neither one.
+ gbm_fix="$W/lib_aarch64/graphics/crusty_gbm_fix/libcrusty.so"
+ [[ -r "$gbm_fix" ]] || { error graphics_provider_missing; exit 2; }
+ weston_extra_preload=":$native_gbm:$gbm_fix"
+ printf 'PD2_EVENT {"event":"compositor_note","phase":"runtime","note":"gbm_compat"}\n'
+ seat_level=info
+else
+ # Resolve real providers before inserting the Crusty proxies.
+ CRUSTY_LIBSDL=$(graphics_provider sdl) || { error graphics_provider_missing;exit 2; }
+ CRUSTY_LIBEGL=$(graphics_provider egl) || { error graphics_provider_missing;exit 2; }
+ export CRUSTY_LIBSDL CRUSTY_LIBEGL
+ if CRUSTY_LIBGBM=$(graphics_provider gbm);then export CRUSTY_LIBGBM;else unset CRUSTY_LIBGBM;fi
+ if CRUSTY_LIBDRM=$(graphics_provider drm);then export CRUSTY_LIBDRM;else unset CRUSTY_LIBDRM;fi
+ weston_env+=(SDL_VIDEO_EGL_DRIVER="$CRUSTY_LIBEGL")
+fi
 # Preserve the verified GDI/DRM compositor environment and input routing.
 export CRUSTY_NO_LIBINPUT=1 CRUSTY_BLOCK_INPUT=0 CRUSTY_SHOW_CURSOR=1 CRUSTY_WLMODE=0 CRUSTY_WLDISP=wayland-pd2
 # Keep the compositor's drawable at the device's physical panel resolution
@@ -210,15 +255,19 @@ PY
  then xwayland_gl="$W/lib_aarch64/graphics/mesa_x11_stub";fi
 fi
 export PD2_NATIVE_PRELOAD=
-preload="$W/lib_aarch64/graphics/crusty_gbm/libcrusty.so"
-backendlib="$W/lib_aarch64/graphics/crusty_gbm"
-weston_args=(-B drm --drm-device card0 --renderer=gl)
 export PD2_CRUSTY_SDL="$(LD_LIBRARY_PATH="$PD2_NATIVE_LIBS" "$W/tools/findlib32" libSDL2-2.0.so.0)"
 export PD2_CRUSTY_EGL="$(LD_LIBRARY_PATH="$PD2_NATIVE_LIBS" "$W/tools/findlib32" libEGL.so.1)"
 export PD2_CRUSTY_GBM="$(LD_LIBRARY_PATH="$PD2_NATIVE_LIBS" "$W/tools/findlib32" libgbm.so.1)"
 export PD2_CRUSTY_DRM="$(LD_LIBRARY_PATH="$PD2_NATIVE_LIBS" "$W/tools/findlib32" libdrm.so.2)"
+mkfifo -m600 "$R/compositor.pipe" || { error invalid_layout;exit 2; }
+[[ -p "$R/compositor.pipe" && ! -L "$R/compositor.pipe" ]] || { error invalid_layout;exit 2; }
+( cd /;exec python3 -B "$PD2_PORT/scripts/graphics_probe.py" --stream ) < "$R/compositor.pipe" & compositor_log_pid=$!
+# Keep the classifier alive between seatd's exit (including early failure)
+# and Weston's exit. Children must not inherit this extra write descriptor.
+exec 5>"$R/compositor.pipe"
 stage seatd_start
-SDL_VIDEO_EGL_DRIVER="$CRUSTY_LIBEGL" LD_LIBRARY_PATH="$backendlib:$W/lib_aarch64" LD_PRELOAD="$preload" "$W/seatd" -g "$group" -l error & seat_pid=$!
+env "${weston_env[@]}" LD_LIBRARY_PATH="$backend_path" LD_PRELOAD="$preload" \
+ "$W/seatd" -g "$group" -l "$seat_level" >&5 2>&1 5>&- & seat_pid=$!
 for ((i=0;i<50;i++)); do [[ -S "$SEATD_SOCK" ]] && break; kill -0 "$seat_pid" 2>/dev/null || break; sleep 0.1; done
 if [[ ! -S "$SEATD_SOCK" ]];then
  if kill -0 "$seat_pid" 2>/dev/null;then error seatd_timeout;else error seatd_failed;fi
@@ -233,18 +282,16 @@ cd "$W" || exit 2
 # not-yet-created X11/Wayland server, or let SDL load the Crusty EGL proxy.
 mkdir -m700 "$R/compositor-runtime" || { error invalid_layout;exit 2; }
 [[ -d "$R/compositor-runtime" && ! -L "$R/compositor-runtime" ]] || { error invalid_layout;exit 2; }
-mkfifo -m600 "$R/compositor.pipe" || { error invalid_layout;exit 2; }
-[[ -p "$R/compositor.pipe" && ! -L "$R/compositor.pipe" ]] || { error invalid_layout;exit 2; }
-( cd /;exec python3 -B "$PD2_PORT/scripts/graphics_probe.py" --stream ) < "$R/compositor.pipe" & compositor_log_pid=$!
 printf 'PD2_EVENT {"event":"compositor_note","phase":"runtime","note":"root_service"}\n'
 for wayland_library in "$W/lib_aarch64/libwayland-server.so.0" "$W/lib_aarch64/libwayland-client.so.0"; do
  [[ -r "$wayland_library" ]] || { error graphics_provider_missing; exit 2; }
 done
 stage weston_start
 setsid env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$R/compositor-runtime" \
- SDL_VIDEO_EGL_DRIVER="$CRUSTY_LIBEGL" CRUSTY_SHOW_CURSOR=0 XWAYLAND_LD_LIBRARY_PATH="${xwayland_gl:+$xwayland_gl:}$W/lib_aarch64" \
- LD_LIBRARY_PATH="$backendlib:$W/lib_aarch64" LD_PRELOAD="$W/lib_aarch64/libwayland-server.so.0:$W/lib_aarch64/libwayland-client.so.0:$preload" "$W/wp_weston" -c "$R/weston.ini" \
- "${weston_args[@]}" --shell=kiosk-shell.so -i0 -Swayland-pd2 --xwayland > "$R/compositor.pipe" 2>&1 & weston_pid=$!
+ "${weston_env[@]}" CRUSTY_SHOW_CURSOR=0 XWAYLAND_LD_LIBRARY_PATH="${xwayland_gl:+$xwayland_gl:}$W/lib_aarch64" \
+ LD_LIBRARY_PATH="$backend_path" LD_PRELOAD="$W/lib_aarch64/libwayland-server.so.0:$W/lib_aarch64/libwayland-client.so.0:$preload$weston_extra_preload" "$W/wp_weston" -c "$R/weston.ini" \
+ "${weston_args[@]}" --shell=kiosk-shell.so -i0 -Swayland-pd2 --xwayland >&5 2>&1 5>&- & weston_pid=$!
+exec 5>&-
 printf '%s\n' "$weston_pid" > "$R/compositor.pid"
 chmod 644 "$R/compositor.pid"
 ready=0

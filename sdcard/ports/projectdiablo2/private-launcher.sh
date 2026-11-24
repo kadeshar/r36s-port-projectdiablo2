@@ -1,6 +1,6 @@
 #!/bin/bash
 # PORTMASTER: projectdiablo2.zip, Project Diablo 2.sh
-# Experimental private offline PD2 launcher, v1.5.
+# Experimental private offline PD2 launcher, v1.6.
 umask 077
 ulimit -c 0
 BASE=$(cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
@@ -93,7 +93,7 @@ pd2_port_cleanup() {
    fi
    for ((i=0;i<450;i++)); do ps -p "$runner_pid" >/dev/null || break; sleep 0.1; done
    if ps -p "$runner_pid" >/dev/null; then
-     for record in metrics.pid compositor-metrics.pid mapper-metrics.pid audio.pid fps.pid game.pid navigator.pid mapper.pid compositor.pid adapter.pid; do
+      for record in metrics.pid compositor-metrics.pid mapper-metrics.pid audio.pid audio-volume.pid fps.pid game.pid navigator.pid mapper.pid compositor.pid adapter.pid; do
        pid=
        [[ -f "$PD2_RUN/$record" && ! -L "$PD2_RUN/$record" ]] && read -r pid < "$PD2_RUN/$record"
        if [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 && $(ps -o pgid= -p "$pid" | tr -d ' ') == "$pid" ]]; then
@@ -137,20 +137,40 @@ emit() {
  last_event_ms=$t
  printf 'PD2_EVENT {%s%s}\n' "$1" "$e"
 }
-emit "\"event\":\"phase\",\"phase\":\"preflight\",\"port_version\":\"1.5\",\"runtime_version\":\"8.0\""
+emit "\"event\":\"phase\",\"phase\":\"preflight\",\"port_version\":\"1.6\",\"runtime_version\":\"8.0\""
 error() { printf 'PD2_EVENT {"event":"runtime_error","phase":"preflight","reason":"%s"}\n' "$1"; exit 1; }
 XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
 if [[ -d /opt/system/Tools/PortMaster ]]; then controlfolder=/opt/system/Tools/PortMaster
 elif [[ -d /opt/tools/PortMaster ]]; then controlfolder=/opt/tools/PortMaster
-elif [[ -d "$XDG_DATA_HOME/PortMaster" ]]; then controlfolder="$XDG_DATA_HOME/PortMaster"
+elif [[ -f "$XDG_DATA_HOME/PortMaster/control.txt" ]]; then controlfolder="$XDG_DATA_HOME/PortMaster"
+elif [[ -f /userdata/system/.local/share/PortMaster/control.txt ]]; then controlfolder=/userdata/system/.local/share/PortMaster
 elif [[ -d /roms2/ports/PortMaster ]]; then controlfolder=/roms2/ports/PortMaster
 else controlfolder=/roms/ports/PortMaster; fi
-[[ -f "$controlfolder/control.txt" ]] || error invalid_layout
-source "$controlfolder/control.txt" || error unsupported_runtime
-export PORT_32BIT=Y
-[[ -f "$controlfolder/device_info.txt" ]] && source "$controlfolder/device_info.txt"
-[[ -f "$controlfolder/mod_${CFW_NAME}.txt" ]] && source "$controlfolder/mod_${CFW_NAME}.txt"
-get_controls || error unsupported_runtime
+[[ -f "$controlfolder/control.txt" ]] || error portmaster_missing
+if command -v knulli-version >/dev/null; then
+  printf 'PD2_EVENT {"event":"portmaster_probe","phase":"preflight","status":"starting"}\n'
+  timeout --kill-after=2 10 bash "$PD2_PORT/scripts/portmaster-knulli.sh" "$controlfolder" > "$PD2_RUN/portmaster.env"
+  pm_rc=$?
+  case "$pm_rc" in 0) ;; 124|137) error portmaster_timeout;; *) error unsupported_runtime;; esac
+  mapfile -d '' -t pm_settings < "$PD2_RUN/portmaster.env"
+  rm -f -- "$PD2_RUN/portmaster.env"
+  [[ "${#pm_settings[@]}" == 6 && "${pm_settings[0]}" == knulli ]] || error unsupported_runtime
+  CFW_NAME=${pm_settings[0]} DEVICE_CPU=${pm_settings[1]} GPTOKEYB=${pm_settings[2]}
+  sdl_controllerconfig=${pm_settings[3]}
+  export LD_LIBRARY_PATH="${pm_settings[4]}"
+  DEVICE_NAME=${pm_settings[5]}
+  unset pm_settings DISPLAY_WIDTH DISPLAY_HEIGHT
+  printf 'PD2_EVENT {"event":"portmaster_probe","phase":"preflight","status":"ready"}\n'
+else
+  # Newer PortMaster hooks can skip SDL detection here. Resolve display with
+  # the standalone timed probe below instead of taking hook dimensions.
+  NO_SDL_RESOLUTION=1 source "$controlfolder/control.txt" || error unsupported_runtime
+  export PORT_32BIT=Y
+  [[ -f "$controlfolder/device_info.txt" ]] && NO_SDL_RESOLUTION=1 source "$controlfolder/device_info.txt"
+  [[ -f "$controlfolder/mod_${CFW_NAME}.txt" ]] && source "$controlfolder/mod_${CFW_NAME}.txt"
+  get_controls || error unsupported_runtime
+  have_pm=1
+fi
 # Firmware hooks may install their own traps or overlay env vars (e.g.
 # mangohud_portmaster.env setting PD2_FPS=4 / LD_PRELOAD); restore ours.
 if [[ -n $_pd2_caller_fps ]]; then export PD2_FPS="$_pd2_caller_fps"; else unset PD2_FPS; fi
@@ -158,15 +178,62 @@ if [[ -n $_pd2_caller_res ]]; then export PD2_GAME_RESOLUTION="$_pd2_caller_res"
 if [[ -n $_pd2_caller_filter ]]; then export PD2_LOOT_FILTER="$_pd2_caller_filter"; else unset PD2_LOOT_FILTER; fi
 if [[ -n $_pd2_caller_ld_preload ]]; then export LD_PRELOAD="$_pd2_caller_ld_preload"; else unset LD_PRELOAD; fi
 unset MANGOHUD MANGOHUD_CONFIGFILE PERFOVERLAY_ENABLED PERFOVERLAY_LEVEL _pd2_caller_fps _pd2_caller_res _pd2_caller_filter _pd2_caller_ld_preload
+_pd2_knulli_rg35xxh() {
+ [[ $1 == knulli ]] || return 1
+ local model=${2,,}
+ model=${model//[^a-z0-9]/}
+ case "$model" in rg35xxh|anbernicrg35xxh) return 0;; esac
+ [[ -r "$3" ]] && tr '\0' '\n' < "$3" | grep -Fxq 'anbernic,rg35xx-h'
+}
+knulli_rg35xxh=0
+if _pd2_knulli_rg35xxh "${CFW_NAME:-}" "${DEVICE_NAME:-}" /proc/device-tree/compatible; then
+ knulli_rg35xxh=1
+fi
 _pd2_valid_res() {
- local w=${1%x*} h=${1#*x}
- [[ $1 =~ ^[0-9]{3,4}x[0-9]{3,4}$ && $w -ge 320 && $w -le 3840 && $h -ge 240 && $h -le 2160 ]]
+  local w=${1%x*} h=${1#*x}
+  [[ $1 =~ ^[0-9]{3,4}x[0-9]{3,4}$ && $w -ge 320 && $w -le 3840 && $h -ge 240 && $h -le 2160 ]]
+}
+_pd2_portmaster_display() {
+ local tool="$controlfolder/sdl_resolution.aarch64" out rc status=missing candidate start_ms duration_ms=0
+ local -a probe_env=(-u LD_PRELOAD)
+ if [[ ${CFW_NAME:-} == knulli ]]; then
+  probe_env+=(-u DISPLAY -u WAYLAND_DISPLAY SDL_VIDEODRIVER=kmsdrm)
+ elif [[ ${SDL_VIDEODRIVER:-} == dummy ]]; then
+  probe_env+=(-u SDL_VIDEODRIVER)
+ fi
+ [[ -f "$tool" && -x "$tool" ]] || tool="$controlfolder/sdl_resolution"
+ if [[ -f "$tool" && -x "$tool" ]]; then
+  # Separate from PortMaster init: SDL queries the KMS mode without requiring
+  # DRM master. A hung/unsupported probe must not stop the port starting.
+  start_ms=$(now_ms)
+  out=$(timeout --kill-after=1 2 env "${probe_env[@]}" \
+   SDL_KMSDRM_REQUIRE_DRM_MASTER=0 "$tool" 2>/dev/null)
+  rc=$?
+  duration_ms=$(( $(now_ms) - start_ms ))
+  (( duration_ms < 0 )) && duration_ms=0
+  case "$rc" in
+   124|137) status=timeout;;
+   0)
+    status=invalid
+    local mode='^(Current Display Resolution: )?([1-9][0-9]{2,3})(x|[[:blank:]]+)([1-9][0-9]{2,3})$'
+    if [[ $out =~ $mode ]]; then
+     candidate="${BASH_REMATCH[2]}x${BASH_REMATCH[4]}"
+     if _pd2_valid_res "$candidate"; then
+      _disp_src=portmaster _disp_res=$candidate status=ready
+     fi
+    fi;;
+   *) status=unavailable;;
+  esac
+ fi
+ printf 'PD2_EVENT {"event":"session_probe","phase":"preflight","check":"display_portmaster","status":"%s","duration_ms":%s}\n' \
+  "$status" "$duration_ms"
+ [[ $status == ready ]]
 }
 _disp_src=default _disp_res=640x480
 if [[ -n $_pd2_caller_display_res ]] && _pd2_valid_res "$_pd2_caller_display_res"; then
  _disp_src=override _disp_res=$_pd2_caller_display_res
-elif [[ -n ${DISPLAY_WIDTH:-} && -n ${DISPLAY_HEIGHT:-} ]] && _pd2_valid_res "${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"; then
- _disp_src=portmaster _disp_res="${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"
+elif _pd2_portmaster_display; then
+ :
 else
  for _drm_mode in /sys/class/drm/card*-*/modes; do
   [[ -r $_drm_mode ]] || continue
@@ -176,19 +243,29 @@ else
   _drm_first=${_drm_first%%[^0-9x]*}
   if _pd2_valid_res "$_drm_first"; then _disp_src=drm _disp_res=$_drm_first; break; fi
  done
- if [[ $_disp_src == default && -r /sys/class/graphics/fb0/virtual_size ]]; then
-  read -r _fb_raw < /sys/class/graphics/fb0/virtual_size 2>/dev/null || true
-  _fb_res=${_fb_raw/,/x}
-  if _pd2_valid_res "$_fb_res"; then _disp_src=fb _disp_res=$_fb_res; fi
+ if [[ $_disp_src == default ]]; then
+  # fbdev virtual_size is backing storage, not the visible mode. Prefer the
+  # current fb mode, or the first advertised mode if current mode is absent.
+  for _fb_mode in /sys/class/graphics/fb0/{mode,modes}; do
+   [[ -r $_fb_mode ]] || continue
+   read -r _fb_raw < "$_fb_mode" 2>/dev/null || true
+   if [[ $_fb_raw =~ ^([A-Za-z]:)?([1-9][0-9]{2,3}x[1-9][0-9]{2,3})([pi](-[0-9]+)?)?$ ]]; then
+    _fb_res=${BASH_REMATCH[2]}
+    if _pd2_valid_res "$_fb_res"; then _disp_src=fb _disp_res=$_fb_res; break; fi
+   fi
+  done
  fi
 fi
+if [[ $_disp_src == override ]]; then
+ printf 'PD2_EVENT {"event":"session_probe","phase":"preflight","check":"display_portmaster","status":"override"}\n'
+fi
 export PD2_DISPLAY_RESOLUTION="$_disp_res"
-unset _pd2_caller_display_res _drm_mode _drm_status_file _drm_first _fb_raw _fb_res
-emit "\"event\":\"session_probe\",\"phase\":\"preflight\",\"check\":\"display_resolution\",\"status\":\"$_disp_src\",\"width\":${PD2_DISPLAY_RESOLUTION%x*},\"height\":${PD2_DISPLAY_RESOLUTION#*x}"
+unset _pd2_caller_display_res _drm_mode _drm_status_file _drm_first _fb_mode _fb_raw _fb_res
+printf 'PD2_EVENT {"event":"session_probe","phase":"preflight","check":"display_resolution","status":"%s","width":%s,"height":%s}\n' \
+ "$_disp_src" "${PD2_DISPLAY_RESOLUTION%x*}" "${PD2_DISPLAY_RESOLUTION#*x}"
 trap pd2_port_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-have_pm=1
 read -r -a SUDO <<< "${ESUDO:-sudo -n}"
 [[ ${SUDO[0]:-} == sudo ]] && SUDO+=(-n)
 if [[ $(id -u) -eq 0 ]]; then
@@ -197,6 +274,11 @@ fi
 export PD2_GPTOKEYB="${GPTOKEYB:-}" PD2_CONTROLLER_CONFIG="${sdl_controllerconfig:-}"
 [[ -n "$PD2_GPTOKEYB" ]] || error unsupported_runtime
 [[ $(uname -m) == aarch64 ]] || error unsupported_runtime
+compositor_stack=crusty
+case "${CFW_NAME:-}:${DEVICE_CPU:-}" in knulli:RK3326) compositor_stack=native_gbm;; esac
+knulli_r36s=0
+device_name=${DEVICE_NAME:-}
+case "${CFW_NAME:-}:${DEVICE_CPU:-}:${device_name,,}" in knulli:RK3326:r36s) knulli_r36s=1;; esac
 # Disable inherited instrumentation before any runtime can print input or memory.
 for key in ${!BOX86_@} ${!WINE@}; do unset "$key"; done
 mkdir -p "$PD2_RUN/gamedata" "$PD2_RUN/weston"
@@ -274,7 +356,8 @@ fi
  PD2_PORT="$PD2_PORT" PD2_RUN="$PD2_RUN" PD2_WESTON="$PD2_WESTON" PD2_USER="$PD2_USER" PD2_HOME="$PD2_HOME" PD2_STATE="$PD2_STATE" \
  PD2_WINE="$PD2_WINE" PD2_BOX="$PD2_BOX" PD2_PREFIX="$PD2_PREFIX" PD2_WORK="$PD2_WORK" PD2_PROFILE="$PD2_PROFILE" PD2_SWAP_AB="$PD2_SWAP_AB" \
  PD2_DIAGNOSTIC="$PD2_DIAGNOSTIC" PD2_GAME_RESOLUTION="$PD2_GAME_RESOLUTION" PD2_DISPLAY_RESOLUTION="$PD2_DISPLAY_RESOLUTION" PD2_LOOT_FILTER="$PD2_LOOT_FILTER" PD2_FPS="$PD2_FPS" PD2_AUDIO_TEST="$PD2_AUDIO_TEST" PD2_AUDIO_PROBE="$PD2_AUDIO_PROBE" PD2_START_MENU="$PD2_START_MENU" \
- PD2_INPUT_MODE="$PD2_INPUT_MODE" PD2_CONTROLLER_TEST="$PD2_CONTROLLER_TEST" PD2_GPTOKEYB="$PD2_GPTOKEYB" PD2_CONTROLLER_CONFIG="$PD2_CONTROLLER_CONFIG" PD2_METRICS="$PD2_METRICS" PD2_PARENT_MNT_NS="$PD2_PARENT_MNT_NS" PD2_HOST_NATIVE_LIBS="${LD_LIBRARY_PATH:-}" \
+  PD2_INPUT_MODE="$PD2_INPUT_MODE" PD2_CONTROLLER_TEST="$PD2_CONTROLLER_TEST" PD2_GPTOKEYB="$PD2_GPTOKEYB" PD2_CONTROLLER_CONFIG="$PD2_CONTROLLER_CONFIG" PD2_METRICS="$PD2_METRICS" PD2_PARENT_MNT_NS="$PD2_PARENT_MNT_NS" PD2_HOST_NATIVE_LIBS="${LD_LIBRARY_PATH:-}" PD2_COMPOSITOR_STACK="$compositor_stack" PD2_KNULLI_R36S="$knulli_r36s" \
+ PD2_KNULLI_RG35XXH="$knulli_rg35xxh" \
  PD2_AUDIO_METRICS="$PD2_AUDIO_METRICS" PD2_AUDIO_DSOUND="$PD2_AUDIO_DSOUND" PD2_AUDIO_SDL="$PD2_AUDIO_SDL" PD2_AUDIO_VARIANT="$PD2_AUDIO_VARIANT" PD2_AUDIO_ROUTE_PROFILE="$PD2_AUDIO_ROUTE_PROFILE" \
  bash "$PD2_PORT/scripts/weston-session.sh" 3>&- 4>&- & runner_pid=$!
 wait "$runner_pid"; rc=$?

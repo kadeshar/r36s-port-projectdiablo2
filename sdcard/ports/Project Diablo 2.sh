@@ -6,6 +6,14 @@ ulimit -c 0
 BASE=$(cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
 export PD2_PORT="$BASE/projectdiablo2"
 
+if [[ ${PD2_EXPERIMENT_ACTIVE:-} != sd-storage-v1 && ! -L "$PD2_PORT" && ! -L "$PD2_PORT/logs" ]]; then
+  mkdir -p "$PD2_PORT/logs" 2>/dev/null
+  startup_log="$PD2_PORT/logs/storage-session.log"
+  if [[ ! -L "$startup_log" && ( ! -e "$startup_log" || -f "$startup_log" ) ]]; then
+    printf '[%s] [INFO] Launcher entry (before PortMaster)\n' "$(date -u +'%Y-%m-%d %H:%M:%S UTC')" >> "$startup_log"
+  fi
+fi
+
 XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
 if [ -d "/opt/system/Tools/PortMaster/" ]; then
   controlfolder="/opt/system/Tools/PortMaster"
@@ -19,7 +27,9 @@ else
   controlfolder="/roms/ports/PortMaster"
 fi
 
-if [[ -f "$controlfolder/control.txt" ]]; then
+# Knulli runs bounded PortMaster setup in the private storage launcher.
+# Do not open SDL/KMS here before storage diagnostics and namespace setup.
+if [[ -f "$controlfolder/control.txt" ]] && { [[ ${PD2_EXPERIMENT_ACTIVE:-} == sd-storage-v1 ]] || ! command -v knulli-version >/dev/null; }; then
   source "$controlfolder/control.txt"
   export PORT_32BIT=Y
   [ -f "${controlfolder}/device_info.txt" ] && source "${controlfolder}/device_info.txt"
@@ -183,7 +193,7 @@ pd2_port_cleanup() {
 trap pd2_port_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-printf 'PD2_EVENT {"event":"phase","phase":"preflight","port_version":"1.5","runtime_version":"8.0"}\n'
+printf 'PD2_EVENT {"event":"phase","phase":"preflight","port_version":"1.6","runtime_version":"8.0"}\n'
 error() { printf 'PD2_EVENT {"event":"runtime_error","phase":"preflight","reason":"%s"}\n' "$1"; exit 1; }
 XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
 if [[ -d /opt/system/Tools/PortMaster ]]; then controlfolder=/opt/system/Tools/PortMaster

@@ -18,8 +18,8 @@ export BOX86_DYNAREC=1 BOX86_DYNAREC_BIGBLOCK=2
 export BOX86_DYNAREC_SAFEFLAGS=1 BOX86_DYNAREC_STRONGMEM=0 BOX86_DYNAREC_CALLRET=0
 export SDL_GAMECONTROLLERCONFIG="$PD2_CONTROLLER_CONFIG" SDL_VIDEODRIVER=x11
 export FONTCONFIG_FILE="$PD2_WESTON/fonts/fonts.conf"
-export PORT_VERSION="${PD2_PORT_VERSION:-1.5}"
-mapper_pid=; mapper_metrics_pid=; navigator_pid=; osk_pid=; game_pid=; metrics_pid=; fps_pid=; audio_probe_pid=; audio_capture_pid=; wine_ready=0
+export PORT_VERSION="${PD2_PORT_VERSION:-1.6}"
+mapper_pid=; mapper_metrics_pid=; navigator_pid=; osk_pid=; game_pid=; metrics_pid=; fps_pid=; audio_probe_pid=; audio_capture_pid=; audio_volume_pid=; wine_ready=0
 game_cwd="$PD2_WORK/ProjectD2"
 dsound_restore_attempted=0
 dsound_restore_file="$PD2_PREFIX/drive_c/pd2-dsound-restore.reg"
@@ -260,6 +260,7 @@ cleanup() {
    [[ "$rc" == 0 ]] && rc=1
   fi
  fi
+ stop_owned "$audio_volume_pid"
  # Inspect backend evidence only after Wine is fully stopped. Logs stay in the
  # user's own prefix, separate from safe_log and the read-only game import.
  if [[ "$PD2_DSOAL_STAGED" == 1 && "$wine_stopped" == 1 ]]; then
@@ -280,10 +281,6 @@ cleanup() {
  done
  if [[ -n "${DSOAL_SESSION:-}" && -d "$PD2_PREFIX/drive_c/pd2-audio/$DSOAL_SESSION" ]]; then
   cp "$PD2_PREFIX/drive_c/pd2-audio/$DSOAL_SESSION"/*.log "$PD2_PORT/logs/" 2>/dev/null || true
- fi
- # Restore initial console audio and volume levels if saved
- if [[ -f "$PD2_RUN/audio_initial.json" ]]; then
-  python3 -B "$PD2_PORT/scripts/audio_volume.py" --restore "$PD2_RUN/audio_initial.json" >/dev/null 2>&1 || true
  fi
  # Persist only prevalidated tiny configuration files, never raw engine logs.
  python3 "$PD2_PORT/scripts/layout.py" --port "$PD2_PORT" --state "$PD2_STATE" --sync-config || true
@@ -523,14 +520,71 @@ if [[ "$audio_test" == 1 ]]; then
  fi
 
  pulse_sock=""
- for sock in /var/run/pulse/native "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native"; do
+ for sock in /var/run/pulse/native "/run/user/$(id -u)/pulse/native" "${XDG_RUNTIME_DIR:-/run}/pulse/native"; do
   if [[ -S "$sock" ]]; then
    pulse_sock="$sock"
    break
   fi
  done
+ if [[ "$audio_variant" == stock && "$audio_route_profile" == baseline &&
+       ${PD2_DIAGNOSTIC:-off} == off && "$controller_test" == 0 ]]; then
+  firmware_audio_probe=1
+ else
+  firmware_audio_probe=0
+ fi
+ if [[ "$firmware_audio_probe" == 1 && -z "$pulse_sock" &&
+       ${PD2_KNULLI_R36S:-0} != 1 && ${PD2_KNULLI_RG35XXH:-0} != 1 ]]; then
+  printf 'PD2_EVENT {"event":"session_probe","phase":"launch","check":"audio_firmware_probe","status":"no_socket"}\n'
+ fi
 
- if [[ "$is_knulli" == 1 && -n "$pulse_sock" ]]; then
+   if [[ ${PD2_KNULLI_R36S:-0} == 1 || ${PD2_KNULLI_RG35XXH:-0} == 1 ]]; then
+    # Wine can bypass the firmware sink via direct ALSA. Keep WinMM and mirror
+    # live sink gain to a private softvol control, never the firmware mixer.
+    gain_profile=r36s
+    if [[ ${PD2_KNULLI_RG35XXH:-0} == 1 ]]; then gain_profile=rg35xxh; fi
+    printf 'PD2_EVENT {"event":"session_probe","phase":"launch","check":"audio_gain_profile","status":"%s"}\n' "$gain_profile"
+    if [[ -n "$pulse_sock" || "$gain_profile" == rg35xxh ]]; then
+     setsid python3 -B "$PD2_PORT/scripts/audio_volume.py" "--$gain_profile-session" "$PD2_RUN" "$pulse_sock" & audio_volume_pid=$!
+    printf '%s\n' "$audio_volume_pid" > "$PD2_RUN/audio-volume.pid"
+    for ((i=0;i<50;i++)); do
+     [[ -f "$PD2_RUN/alsa-gain.conf" ]] && break
+     kill -0 "$audio_volume_pid" 2>/dev/null || break
+     sleep 0.1
+    done
+   fi
+   if [[ -f "$PD2_RUN/alsa-gain.conf" && ! -L "$PD2_RUN/alsa-gain.conf" ]] && kill -0 "$audio_volume_pid" 2>/dev/null; then
+    export ALSA_CONFIG_PATH="$PD2_RUN/alsa-gain.conf"
+   else
+    stop_owned "$audio_volume_pid"
+    audio_volume_pid=
+    # Fail closed rather than let Wine enumerate a full-volume hardware PCM.
+    cat > "$PD2_RUN/alsa-gain-muted.conf" <<'EOF'
+pcm.!default { type null }
+pcm.!plughw {
+ @args [ CARD DEV SUBDEV ]
+ @args.CARD { type string default "0" }
+ @args.DEV { type integer default 0 }
+ @args.SUBDEV { type integer default -1 }
+ type null
+}
+EOF
+    export ALSA_CONFIG_PATH="$PD2_RUN/alsa-gain-muted.conf"
+    printf 'PD2_EVENT {"event":"session_probe","phase":"launch","check":"audio_session_gain","status":"muted"}\n'
+   fi
+   refresh_box_env
+   printf 'PD2_EVENT {"event":"session_probe","phase":"launch","check":"audio_config_path","status":"active"}\n'
+   printf 'PD2_EVENT {"event":"session_probe","phase":"launch","check":"audio_backend","status":"alsa"}\n'
+   elif [[ "$firmware_audio_probe" == 1 && -n "$pulse_sock" ]] &&
+        pulse_plugin_dir=$(python3 -B "$PD2_PORT/scripts/audio_volume.py" --probe-pulse \
+          "$PD2_PORT" "$PD2_WORK" "$PD2_RUN" "$pulse_sock"); then
+   # Both Wine PCM names go through the tested 32-bit Pulse plugin. There is
+   # no direct hardware fallback in this config and no extra gain to apply.
+   export ALSA_CONFIG_PATH="$PD2_RUN/alsa-pulse-verified.conf"
+   export ALSA_PLUGIN_DIR="$pulse_plugin_dir" PULSE_SERVER="unix:$pulse_sock"
+   refresh_box_env
+   printf 'PD2_EVENT {"event":"session_probe","phase":"launch","check":"audio_config_path","status":"active"}\n'
+   printf 'PD2_EVENT {"event":"session_probe","phase":"launch","check":"audio_backend","status":"alsa"}\n'
+  elif [[ "$is_knulli" == 1 && -n "$pulse_sock" ]]; then
   # On Knulli (Allwinner H700) with Pipewire-pulse active:
   # 1. Do NOT load alsa-legacy-armhf (compiled for RK3326 kernel 4.4; breaks plugins on H700)
   # 2. Point ALSA_PLUGIN_DIR to /usr/lib32/alsa-lib where libasound_module_pcm_pulse.so resides
@@ -569,10 +623,6 @@ EOF
    printf 'PD2_EVENT {"event":"session_probe","phase":"launch","check":"audio_config_path","status":"default"}\n'
   fi
   printf 'PD2_EVENT {"event":"session_probe","phase":"launch","check":"audio_backend","status":"alsa"}\n'
-  if [[ "$is_knulli" == 1 ]]; then
-   python3 -B "$PD2_PORT/scripts/audio_volume.py" --save "$PD2_RUN/audio_initial.json" || true
-   python3 -B "$PD2_PORT/scripts/audio_volume.py" --init || true
-  fi
  fi
 fi
 if [[ "$dsound_mode" != off ]]; then

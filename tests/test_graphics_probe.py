@@ -8,7 +8,7 @@ s=importlib.util.spec_from_file_location('graphics_probe_test',SCRIPTS/'graphics
 import safe_log
 class GraphicsProbeTests(unittest.TestCase):
  def setUp(self):
-  self.base=ROOT/'tests'/('graphics-fixture-'+uuid.uuid4().hex);self.base.mkdir()
+  self.base=ROOT/'.temp'/('graphics-fixture-'+uuid.uuid4().hex);self.base.mkdir(parents=True)
   self.addCleanup(shutil.rmtree,self.base);self.weston=self.base/'weston';self.weston.mkdir()
  def elf(self,path,arch='aarch64'):
   path.parent.mkdir(parents=True,exist_ok=True);h=bytearray(20);h[:4]=b'\x7fELF';h[4],machine=probe.ARCH[arch];h[5]=1;struct.pack_into('<H',h,18,machine);path.write_bytes(h);return path
@@ -74,6 +74,61 @@ class GraphicsProbeTests(unittest.TestCase):
   value=probe.classify('[01:02:03.456] /private/Xwayland: error while loading shared libraries: libcrypto.so.1.1: cannot open shared object file: No such file or directory')
   self.assertEqual(value['library'],'libcrypto.so.1.1');self.assertNotIn('private',json.dumps(value))
   self.assertIsNone(probe.classify('[01:02:03.456] PD2_EVENT {"event":"compositor_note","note":"root_service"}'))
+ def test_drm_card_prefers_connected_output_over_card0_and_render_nodes(self):
+  dev=self.base/'dev';sysfs=self.base/'sys';dev.mkdir();sysfs.mkdir()
+  for name in ('card0','card1','card2','card10','renderD128'):
+   (dev/name).touch()
+  for name,status in [('card0-HDMI-A-1','disconnected'),('card10-DSI-1','connected'),('card2-DSI-1','connected'),('card1-DSI-1','connected')]:
+   connector=sysfs/name;connector.mkdir();(connector/'status').write_text(status+'\n')
+  with mock.patch.object(pathlib.Path,'is_char_device',lambda p:p.name!='card1'):
+   self.assertEqual(probe.select_drm_card(dev,sysfs),'card2')
+   self.assertEqual(probe.select_drm_card(dev,self.base/'missing'),'card0')
+  self.assertIsNone(probe.select_drm_card(dev,sysfs))
+ def test_drm_and_seat_diagnostics_are_accepted_without_raw_data(self):
+  pairs={
+   'initializing drm backend':('note','drm_initializing'),
+   'libseat: session control granted':('note','seat_active'),
+   'using /dev/dri/card1':('note','drm_opened'),
+   '[seat.c:123] Opened client 1 on seat0':('note','seat_client_opened'),
+   '[terminal.c:123] Could not open target tty: private':('reason','seat_vt_failed'),
+   '[seat.c:123] Could not make device fd drm master: private':('reason','drm_master_failed'),
+   'libseat: could not open seat':('reason','seat_session_failed'),
+   "ERROR: DRM device '/private/path' is not a KMS device.":('reason','drm_kms_failed'),
+  }
+  for raw,(field,code) in pairs.items():
+   with self.subTest(raw=raw):
+    value=probe.classify('[01:02:03.456] '+raw)
+    self.assertEqual(value[field],code)
+    self.assertIsNotNone(safe_log.validate_event(value))
+    self.assertNotIn('private',json.dumps(value))
+  event={'event':'drm_selection','phase':'runtime','stack':'native_gbm','card':2}
+  self.assertIsNotNone(safe_log.validate_event(event))
+  for override in ({'card':'card2'},{'card':1000},{'phase':'launch'},{'stack':'other'},{'path':'/dev/dri/card2'}):
+   self.assertIsNone(safe_log.validate_event(dict(event,**override)))
+ def test_native_gbm_is_scoped_to_knulli_rk3326(self):
+  launcher=(SCRIPTS.parent/'private-launcher.sh').read_text()
+  self.assertIn('knulli:RK3326) compositor_stack=native_gbm',launcher)
+  self.assertIn('PD2_COMPOSITOR_STACK="$compositor_stack"',launcher)
+  weston=(SCRIPTS/'weston-session.sh').read_text()
+  self.assertIn('weston_args=(-B drm --drm-device "$drm_card" --renderer=gl)',weston)
+  self.assertIn('backend_path="$native_aliases:$W/lib_aarch64${native_search:+:$native_search}"',weston)
+  self.assertIn('ln -s -- "$native_egl" "$native_aliases/libEGL.so"',weston)
+  self.assertIn('ln -s -- "$native_gbm" "$native_aliases/libgbm.so.1"',weston)
+  self.assertIn('ln -s -- "$native_gles" "$native_aliases/libGLESv2.so"',weston)
+  self.assertIn('weston_extra_preload=":$native_gbm:$gbm_fix"',weston)
+ def test_dlopen_failures_log_only_known_libraries_and_symbol_families(self):
+  cases=[
+   ('libEGL.so: cannot open shared object file: No such file or directory',{'event':'runtime_error','reason':'missing_library','library':'libEGL.so'}),
+   ('private.so: cannot open shared object file: No such file or directory',{'event':'runtime_error','reason':'compositor_module_failed'}),
+   ('/private/path: undefined symbol: gbm_private',{'event':'module_loader_error','kind':'undefined_symbol','family':'gbm'}),
+   ('/private/path: undefined symbol: gbm_bo_get_fd_for_plane',{'event':'module_loader_error','kind':'undefined_symbol','family':'gbm','symbol':'gbm_bo_get_fd_for_plane'}),
+   ("/private/path: version `GLIBC_PRIVATE' not found (required by /private/bin)",{'event':'module_loader_error','kind':'version_mismatch','family':'other'}),
+  ]
+  for raw,expected in cases:
+   event=probe.classify('[01:02:03.456] Failed to load module: '+raw)
+   self.assertEqual(event,dict(expected,phase='runtime'))
+   self.assertIsNotNone(safe_log.validate_event(event))
+   self.assertNotIn('private',json.dumps(event))
  def test_compositor_env_is_scoped_root_game_is_nonroot(self):
   source=(SCRIPTS/'weston-session.sh').read_text()
   self.assertIn('setsid env -u DISPLAY -u WAYLAND_DISPLAY',source)

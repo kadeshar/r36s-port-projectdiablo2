@@ -93,6 +93,7 @@
   "projectdiablo2/scripts/run-game.sh",
   "projectdiablo2/scripts/weston-session.sh",
   "projectdiablo2/scripts/private-namespace.sh",
+  "projectdiablo2/scripts/portmaster-knulli.sh",
   "projectdiablo2/scripts/graphics_probe.py",
   "projectdiablo2/scripts/x11_probe.py",
   "projectdiablo2/scripts/x11_auth.py",

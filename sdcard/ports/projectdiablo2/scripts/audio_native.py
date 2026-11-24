@@ -126,7 +126,8 @@ def _project_report(content, has_plughw):
     return results
 
 
-def native_events(port, work, environ=None, runner=subprocess.run, machine=None, proc_root='/proc/asound', arch='armhf'):
+def native_events(port, work, environ=None, runner=subprocess.run, machine=None, proc_root='/proc/asound',
+                  arch='armhf', timeout=8, probe_node=None):
     # Test hooks are function-only; never accept a different binary/library CLI.
     check = 'audio_native_armhf' if arch == 'armhf' else 'audio_native_aarch64'
     supported = ('aarch64', 'arm64', 'armv7l', 'armv8l', 'arm') if arch == 'armhf' else ('aarch64', 'arm64')
@@ -146,11 +147,11 @@ def native_events(port, work, environ=None, runner=subprocess.run, machine=None,
             target = Path(directory) / ('alsa-native.' + arch)
             target.write_bytes(content)
             target.chmod(0o500)
-            node = plughw_node(proc_root)
+            node = probe_node if probe_node is not None else plughw_node(proc_root)
             command = [str(target)] + ([node] if node else [])
             with tempfile.TemporaryFile(dir=directory) as output:
                 result = runner(command, env=env, stdout=output, stderr=subprocess.DEVNULL,
-                                timeout=8, start_new_session=True, check=False)
+                                 timeout=timeout, start_new_session=True, check=False)
                 if result.returncode != 0:
                     return [event(check, 'failed')]
                 output.seek(0)

@@ -75,6 +75,7 @@ Insert SD card into console, power on, open **Ports** in EmulationStation, and s
 - **[`AGENTS.md`](AGENTS.md):** Architectural, technical, and operational knowledge base for AI agents and developers (RK3326 SoC specs, runtime stack architecture, rules of code integrity).
 - **[`MEMORY.md`](MEMORY.md):** Chronological log of research, diagnostics, and problem-solving (audio missing, black screen, audio underruns, FPS optimizations).
 - **[`docs/`](docs/):** Central documentation directory (diagnostic procedures and full port documentation).
+- **[`Changelog`](docs/CHANGELOG.md):** User-facing changes by port version.
 - **[`sdcard/ports/`](sdcard/ports/):** Clean distribution files intended to be copied to the console's SD card:
   - `Project Diablo 2.sh` — **Official production launcher** (tested on hardware).
   - `projectdiablo2/` — Complete script runtime, compatibility libraries, and configuration files.
