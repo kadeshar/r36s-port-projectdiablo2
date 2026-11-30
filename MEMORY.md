@@ -4,6 +4,16 @@ This document records the detailed history of engineering work, architectural an
 
 ---
 
+## `1.7-test.1` — automap without FN (2026-11-25)
+
+- L3+R3 previously opened the on-screen keyboard. It now taps Tab via the session's Xwayland display when both mapped stick clicks are pressed, in either order. Both stick buttons still pass through; repeats, resync, and button diagnostics do not fire the shortcut. Select/FN + X/Y and Select/FN + D-pad Down retain keyboard behavior. RG35XX-H keeps its existing R3-to-Guide map binding without injecting a second toggle.
+- Sanitized `map_hotkey` logs the first outcome and changes (`tab_sent`, `native_guide`, `unavailable`). `tab_sent` reports XTEST submission, not in-game confirmation. Updated all six version pins plus runner and HUD fallbacks. Windows regression: 926 tests, 133 skipped, no failures; Bash syntax passed.
+- Initial Knulli deployment blocked: `192.168.50.136` identified itself as dArkOS, `192.168.50.135` did not answer SSH, and no Knulli SHARE partition was mounted.
+- User then requested dArkOS deployment. Updated nine payload files under `/roms2/ports` on `192.168.50.136` and verified all nine by SHA-256. Console Bash/Python syntax checks passed; `libX11.so.6` and `libXtst.so.6` loaded as `ark`. Backup: `.temp/backup-pre-1.7-test.1-darkos-20261125-113418/`. Game data, config, prefix, saves, and runtimes unchanged. No game launched; hardware test pending.
+- Built `.temp/release/projectdiablo2-port-1.7-test.1.zip` directly from `sdcard/ports`, matching the 126-file release scope of `1.6`. Verified ZIP CRC, executable modes, version pins, runtime pins, and per-file hashes. Size: 188,291,732 bytes; SHA-256 `36a55022185269d18e1a870d618d3a90ecc4b2cbec924bd95e6ed63e961060ee`. No original game files included.
+
+---
+
 ## `1.6-test.2` test ZIP (2026-11-22)
 
 - User confirmed volume buttons change game volume on R36S with both Knulli and dArkOS RE. This confirms the user-visible result on those devices, not the exact dArkOS audio route. Knulli RG35XX-H display and volume still need a hardware retest.

@@ -206,6 +206,25 @@ class OSKVirtualKeyboardTests(unittest.TestCase):
         self.assertEqual(len(xtest_reqs), 8)
         self.assertTrue(all(r[1] == 2 for r in xtest_reqs))
 
+    def test_tap_x11_tab_uses_current_display_and_sends_one_tap(self):
+        x11, xtst = mock.MagicMock(), mock.MagicMock()
+        x11.XOpenDisplay.return_value = 0x1000
+        x11.XKeysymToKeycode.return_value = 23
+        with mock.patch.dict(osk.os.environ, {'DISPLAY': ':17'}), \
+                mock.patch('ctypes.CDLL', side_effect=[x11, xtst]):
+            self.assertTrue(osk.tap_x11_tab())
+        x11.XOpenDisplay.assert_called_once_with(b':17')
+        x11.XKeysymToKeycode.assert_called_once_with(0x1000, 0xff09)
+        self.assertEqual(xtst.XTestFakeKeyEvent.call_args_list,
+                         [mock.call(0x1000, 23, 1, 0), mock.call(0x1000, 23, 0, 25)])
+        x11.XSync.assert_called_once_with(0x1000, 0)
+        x11.XCloseDisplay.assert_called_once_with(0x1000)
+
+    def test_tap_x11_tab_does_not_guess_display(self):
+        with mock.patch.dict(osk.os.environ, {'DISPLAY': ''}), mock.patch('ctypes.CDLL') as load:
+            self.assertFalse(osk.tap_x11_tab())
+        load.assert_not_called()
+
     def test_type_via_libxtst_mock(self):
         mock_x11 = mock.MagicMock()
         mock_xtst = mock.MagicMock()

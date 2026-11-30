@@ -298,6 +298,37 @@ def type_string(fd, text, send_enter=True, sleep_fn=time.sleep, replace=False):
         emit_key(fd, KEY_ENTER, 0)
 
 
+def tap_x11_tab():
+    """Tap Tab in the current session's Xwayland display."""
+    import ctypes
+
+    display = os.environ.get('DISPLAY')
+    if not display:
+        return False
+    x11 = ctypes.CDLL('libX11.so.6')
+    xtst = ctypes.CDLL('libXtst.so.6')
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+    xtst.XTestFakeKeyEvent.restype = ctypes.c_int
+    dpy = x11.XOpenDisplay(os.fsencode(display))
+    if not dpy:
+        return False
+    try:
+        code = x11.XKeysymToKeycode(dpy, 0xff09)  # XK_Tab
+        if not code or not xtst.XTestFakeKeyEvent(dpy, code, 1, 0):
+            return False
+        released = xtst.XTestFakeKeyEvent(dpy, code, 0, 25)
+        x11.XSync(dpy, 0)
+        return bool(released)
+    finally:
+        x11.XCloseDisplay(dpy)
+
+
 def type_via_libxtst(text, send_enter=False, delay=0.035, sleep_fn=time.sleep, replace=False):
     """Type string into focused X11 window using libXtst and libX11 ctypes."""
     try:

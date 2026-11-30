@@ -186,6 +186,7 @@ def validate_event(value, allow_summary=False):
             'controller_mapper': ('ready', 'missing', 'denied', 'invalid', 'fallback'),
              'mapper_layout': ('standard', 'retrogame', 'rg35xxh', 'deeplay', 'manual'),
              'pointer_axes': ('inverted', 'calibrated', 'knulli_r36s_left'),
+             'map_hotkey': ('tab_sent', 'native_guide', 'unavailable'),
              'audio_session_gain': ('observed', 'synced', 'changed', 'closing', 'muted', 'unavailable'),
              'audio_gain_profile': ('r36s', 'rg35xxh'),
              'audio_gain_source': ('wpctl', 'pactl', 'unavailable'),

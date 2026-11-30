@@ -566,6 +566,50 @@ class ButtonObserver:
             self._publish()
 
 
+class MapChord:
+    """Detect a fresh L3+R3 press using the active physical mapping."""
+    def __init__(self, keys, keybits, layout):
+        self.left = {c for c, target in keys.items()
+                     if target == 'THUMBL' and bits_set(keybits, c)}
+        self.right = {c for c, target in keys.items()
+                      if target == 'THUMBR' and bits_set(keybits, c)}
+        # Deeplay's existing R3 -> Guide already opens the map. Do not
+        # inject Tab as well or the map would toggle twice.
+        self.native = layout == 'rg35xxh' and keys.get(0x13c) == 'MODE' and bits_set(keybits, 0x13c)
+        if self.native:
+            self.right.add(0x13c)
+        self.mask = sum(1 << c for c in self.left | self.right)
+        self.resync(0)
+
+    def resync(self, keybits):
+        self.held = keybits & self.mask
+
+    def press(self, code, value):
+        if code not in self.left and code not in self.right:
+            return False
+        bit = 1 << code
+        if value == 0:
+            self.held &= ~bit
+        elif value == 1 and not self.held & bit:
+            side, other = (self.left, self.right) if code in self.left else (self.right, self.left)
+            fresh = not any(self.held & (1 << c) for c in side)
+            self.held |= bit
+            return fresh and any(self.held & (1 << c) for c in other)
+        return False
+
+
+def map_hotkey_status(native):
+    if native:
+        return 'native_guide'
+    try:
+        from osk import tap_x11_tab
+        if tap_x11_tab():
+            return 'tab_sent'
+    except (OSError, ImportError, AttributeError, ValueError):
+        pass
+    return 'unavailable'
+
+
 class Translator:
     """Translate events without retaining or logging raw physical input."""
     def __init__(self, keys, triggers, ranges, emit, axis_map=None, has_hat_axes=False,
@@ -712,6 +756,9 @@ def main():
         translator = Translator(keys, triggers, ranges, emit, axis_map=axis_map,
                                 has_hat_axes=has_hat_axes, reversed_axes=reversed_axes)
         initial_keys = snapshot(pfd, translator)
+        map_chord = MapChord(keys, pad[4], layout)
+        map_chord.resync(initial_keys)
+        last_map_status = None
         observer = None
         if os.environ.get('PD2_CONTROLLER_TEST') == '1' and os.environ.get('PD2_WORK'):
             observer = ButtonObserver(Path(os.environ['PD2_WORK']) / 'ProjectD2',
@@ -745,6 +792,8 @@ def main():
                 elif dropped:
                     if kind == EV_SYN and code == SYN_REPORT:
                         current_keys = snapshot(pfd, translator)
+                        map_chord.resync(current_keys)
+                        held_physical = {c for c in range(KEY_MAX + 1) if current_keys & (1 << c)}
                         if observer is not None:
                             observer.resync(current_keys)
                         dropped = False
@@ -753,6 +802,11 @@ def main():
                         observer.process(kind, code, value)
                     else:
                         if kind == EV_KEY:
+                            if map_chord.press(code, value):
+                                status = map_hotkey_status(map_chord.native)
+                                if status != last_map_status:
+                                    probe_event(status, 'map_hotkey')
+                                    last_map_status = status
                             if value == 1:
                                 held_physical.add(code)
                             elif value == 0:
@@ -764,30 +818,20 @@ def main():
                                 SELECT_FN = {c for c, tgt in keys.items() if tgt in ('SELECT', 'MODE')}
                                 X_BUTTONS = {c for c, tgt in keys.items() if tgt in ('X', 'Y')}
                                 DOWN_BUTTONS = {c for c, tgt in keys.items() if tgt == 'DOWN'}
-                                L3_R3 = ({c for c, tgt in keys.items() if tgt == 'THUMBL'},
-                                         {c for c, tgt in keys.items() if tgt == 'THUMBR'})
                             elif layout == 'rg35xxh':
                                 SELECT_FN = {0x136, 0x13c, 0x162}
                                 X_BUTTONS = {0x133, 0x132}
                                 DOWN_BUTTONS = {0x221}
-                                L3_R3 = ({0x139}, {0x13c})
                             else:
                                 SELECT_FN = {0x2c0, 0x13a, 0x2c4, 0x13c}
                                 X_BUTTONS = {0x133, 0x134}
                                 DOWN_BUTTONS = {0x221, 108}
-                                L3_R3 = ({0x2c2, 0x13d}, {0x2c3, 0x13e})
 
                             is_select_down = bool(held_physical & SELECT_FN)
                             # Select + X or Select + Y
                             if code in X_BUTTONS and is_select_down:
                                 is_osk_trigger = True
                             elif code in SELECT_FN and bool(held_physical & X_BUTTONS):
-                                is_osk_trigger = True
-                            # L3+R3
-                            elif L3_R3[0] and L3_R3[1] and (
-                                (code in L3_R3[1] and bool(held_physical & L3_R3[0])) or
-                                (code in L3_R3[0] and bool(held_physical & L3_R3[1]))
-                            ):
                                 is_osk_trigger = True
                             # Select + D-Pad Down
                             elif code in DOWN_BUTTONS and is_select_down:
@@ -803,6 +847,7 @@ def main():
                                     sys.stderr.write(f'PD2 OSK error: {err}\n')
                                     sys.stderr.flush()
                                 current_keys = snapshot(pfd, translator)
+                                map_chord.resync(current_keys)
                                 held_physical = {c for c in range(KEY_MAX + 1) if current_keys & (1 << c)}
                                 continue
                     translator.process(kind, code, value)

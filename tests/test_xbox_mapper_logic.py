@@ -34,6 +34,56 @@ ABS = 0x1b
 PAD = ('/dev/input/event3', 'GO-Super Gamepad', 0x484b, 0x1100, KEYS, ABS)
 
 
+class MapChordTests(unittest.TestCase):
+    def test_both_orders_on_r36s_linux_and_manual_without_fn(self):
+        for layout, left, right in (('standard', 0x2c2, 0x2c3),
+                                    ('retrogame', 0x13d, 0x13e),
+                                    ('manual', 41, 42)):
+            for first, second in ((left, right), (right, left)):
+                with self.subTest(layout=layout, first=first):
+                    chord = m.MapChord({left: 'THUMBL', right: 'THUMBR'},
+                                       (1 << left) | (1 << right), layout)
+                    self.assertFalse(chord.native)
+                    self.assertFalse(chord.press(first, 1))
+                    self.assertTrue(chord.press(second, 1))
+                    self.assertFalse(chord.press(second, 2))
+                    self.assertFalse(chord.press(second, 1))
+                    self.assertFalse(chord.press(second, 0))
+                    self.assertTrue(chord.press(second, 1))
+
+    def test_resync_never_fires_from_held_buttons(self):
+        chord = m.MapChord({41: 'THUMBL', 42: 'THUMBR'}, (1 << 41) | (1 << 42), 'manual')
+        chord.press(41, 1)
+        chord.resync(0)  # Lost L3 release.
+        self.assertFalse(chord.press(42, 1))
+        chord.resync((1 << 41) | (1 << 42))
+        self.assertFalse(chord.press(41, 1))
+        self.assertFalse(chord.press(41, 0))
+        self.assertTrue(chord.press(41, 1))
+
+    def test_deeplay_uses_existing_r3_guide_without_sending_tab(self):
+        keys = {0x139: 'THUMBL', 0x13c: 'MODE', 0x162: 'MODE'}
+        chord = m.MapChord(keys, sum(1 << c for c in keys), 'rg35xxh')
+        self.assertTrue(chord.native)
+        self.assertFalse(chord.press(0x139, 1))
+        self.assertFalse(chord.press(0x162, 1))
+        self.assertTrue(chord.press(0x13c, 1))
+        tap = mock.Mock()
+        with mock.patch.dict(sys.modules, {'osk': types.SimpleNamespace(tap_x11_tab=tap)}):
+            self.assertEqual(m.map_hotkey_status(chord.native), 'native_guide')
+        tap.assert_not_called()
+
+    def test_missing_stick_and_tab_failure(self):
+        chord = m.MapChord({41: 'THUMBL', 42: 'THUMBR'}, 1 << 41, 'manual')
+        self.assertFalse(chord.press(41, 1))
+        self.assertFalse(chord.press(42, 1))
+        tap = mock.Mock(side_effect=[True, False, OSError('unavailable')])
+        with mock.patch.dict(sys.modules, {'osk': types.SimpleNamespace(tap_x11_tab=tap)}):
+            self.assertEqual(m.map_hotkey_status(False), 'tab_sent')
+            self.assertEqual(m.map_hotkey_status(False), 'unavailable')
+            self.assertEqual(m.map_hotkey_status(False), 'unavailable')
+
+
 class KnulliPointerTests(unittest.TestCase):
     def test_knulli_r36s_default_flips_only_left_stick(self):
         reversed_axes = m.default_reversed_axes('standard', 0x484b, 0x1100, True)

@@ -114,6 +114,10 @@ class SafeLogTests(unittest.TestCase):
         self.assertEqual(safe_log.validate_event(value), value)
         self.assertIsNone(safe_log.validate_event(dict(value, status='arbitrary pad name')))
         self.assertIsNone(safe_log.validate_event(dict(value, phase='game')))
+        for status in ('tab_sent', 'native_guide', 'unavailable'):
+            value = dict(event='session_probe', phase='launch', check='map_hotkey', status=status)
+            self.assertEqual(safe_log.validate_event(value), value)
+            self.assertIsNone(safe_log.validate_event(dict(value, raw_buttons=123)))
 
     def setUp(self):
         if os.name == "nt":

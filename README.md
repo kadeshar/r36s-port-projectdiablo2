@@ -103,6 +103,7 @@ The production launcher uses **PD2's native controller support** through a virtu
 
 | Shortcut | Action |
 |---|---|
+| **L3 + R3** | **Automap** — press both sticks to toggle the map without FN. On RG35XX-H, the existing R3 map shortcut still works on its own. |
 | **FN + X** or **SELECT + X** | **On-Screen Keyboard (OSK)** — toggle virtual keyboard for text input (e.g. character creation) |
 | **FN + R1** (or **SELECT + R1**) | **Performance Overlay Level** — toggle in-game performance overlay level (`OFF -> Minimal FPS -> Bar -> Detailed HUD -> Full OSD -> OFF`) |
 | **FN + R2** (or **SELECT + R2**) | **Reset Performance Data** — reset frametime graph and performance statistics (`AVG`, `1% LOW`, `0.1%low`) |
