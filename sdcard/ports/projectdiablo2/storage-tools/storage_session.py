@@ -9,7 +9,7 @@ import signal
 import subprocess
 import sys
 
-from storage_common import StorageError, no_links, regular, source_data, validated
+from storage_common import StorageError, no_links, regular, rocknix_launch, source_data, validated
 
 
 def call(args, **kwargs):
@@ -67,6 +67,13 @@ def run(args):
     user = pwd.getpwuid(args.uid)
     # Trust the stamp from the already-held launcher session lock (size-only)
     # to keep session startup off the multi-sha256 path; stale/missing fails closed.
+    use_rocknix = rocknix_launch(args.mode)
+    if use_rocknix:
+        port, info, _ = validated(args.port, trust_stamp=True, validate_state=False)
+        if not current_ns or args.parent_ns in ('none', current_ns):
+            raise StorageError('ROCKNIX requires a private mount namespace')
+        from rocknix_session import launch
+        return launch(port, info, is_image_attached)
     port, info, pins = validated(args.port, trust_stamp=True)
     image = port / info['state_file']
     # Loop devices are global even when mounts are private. Never attach an image
@@ -167,7 +174,7 @@ def main():
     args = parser.parse_args()
     try:
         return run(args)
-    except (OSError, ValueError, StorageError) as exc:
+    except (OSError, ValueError, StorageError, subprocess.SubprocessError) as exc:
         print('PD2 SD storage: ' + str(exc), file=sys.stderr)
         return 1
 

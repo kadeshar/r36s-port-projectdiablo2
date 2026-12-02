@@ -152,7 +152,7 @@ class Screen:
                 raise MenuDisplayError('connect_failed')
             self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self.socket.settimeout(self._remaining(deadline))
-            self.socket.connect('/tmp/.X11-unix/X0')
+            self.socket.connect(x11_probe.menu_socket_path())
             stage = 'setup_invalid'
             name = x11_probe.AUTH_NAME
             self._send(struct.pack('<BBHHHHH', ord('l'), 0, 11, 0, len(name), len(cookie), 0) + _pad(name) + _pad(cookie), deadline)

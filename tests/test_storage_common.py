@@ -220,6 +220,16 @@ class TestVerifyStamp(unittest.TestCase):
     def _stamp(self, port):
         return json.loads((port / 'logs' / storage_common.STAMP_FILE).read_text(encoding='utf-8'))
 
+    def test_runtime_validation_without_unused_state_image(self):
+        port = self._make_port()
+        state = port / 'storage/state.ext4'
+        state.unlink()
+        with mock.patch.object(storage_common, 'ensure_state_image') as ensure:
+            storage_common.validated(port, write_stamp=True, validate_state=False)
+            storage_common.validated(port, trust_stamp=True, validate_state=False)
+        ensure.assert_not_called()
+        self.assertFalse(state.exists())
+
     def test_full_validation_writes_schema1_stamp(self):
         port = self._make_port()
         result = storage_common.validated(port, write_stamp=True)

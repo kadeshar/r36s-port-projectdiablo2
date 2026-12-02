@@ -300,6 +300,10 @@ def type_string(fd, text, send_enter=True, sleep_fn=time.sleep, replace=False):
 
 def tap_x11_tab():
     """Tap Tab in the current session's Xwayland display."""
+    return tap_x11_key(0xff09)  # XK_Tab
+
+
+def tap_x11_key(keysym):
     import ctypes
 
     display = os.environ.get('DISPLAY')
@@ -319,7 +323,7 @@ def tap_x11_tab():
     if not dpy:
         return False
     try:
-        code = x11.XKeysymToKeycode(dpy, 0xff09)  # XK_Tab
+        code = x11.XKeysymToKeycode(dpy, keysym)
         if not code or not xtst.XTestFakeKeyEvent(dpy, code, 1, 0):
             return False
         released = xtst.XTestFakeKeyEvent(dpy, code, 0, 25)
@@ -533,7 +537,8 @@ class OSKScreen:
             raise OSKDisplayError('connect_failed')
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.socket.settimeout(TIMEOUT)
-        self.socket.connect('/tmp/.X11-unix/X0')
+        endpoint = x11_probe.menu_socket_path() if x11_probe is not None else '/tmp/.X11-unix/X0'
+        self.socket.connect(endpoint)
 
         name = getattr(x11_probe, 'AUTH_NAME', b'MIT-MAGIC-COOKIE-1')
         self._send(struct.pack('<BBHHHHH', ord('l'), 0, 11, 0, len(name), len(cookie), 0) +

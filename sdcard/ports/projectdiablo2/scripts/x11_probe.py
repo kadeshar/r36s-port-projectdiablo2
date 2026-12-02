@@ -2,15 +2,27 @@
 """Nonroot, local-only X11 Setup check using one private session cookie.
 Never persist reply/vendor/auth bytes; no Xlib/xdpyinfo, TCP or arbitrary files.
 """
-import errno,json,os,socket,stat,struct,sys,time
+import errno,json,os,re,socket,stat,struct,sys,time
 sys.dont_write_bytecode=True
-PATH='/tmp/.X11-unix/X0';AUTH_NAME=b'MIT-MAGIC-COOKIE-1';DISPLAY=b'0';MAX_AUTH=4096
-ENDPOINTS={'filesystem':PATH,'abstract':'\0'+PATH}
+AUTH_NAME=b'MIT-MAGIC-COOKIE-1';MAX_AUTH=4096
+
+def endpoints():
+ path=menu_socket_path()
+ return {'filesystem':path,'abstract':'\0'+path}
+
+def display_number():
+ value=os.environ.get('PD2_X11_DISPLAY_NUMBER','0')
+ if not re.fullmatch(r'0|[1-9][0-9]{0,3}',value):raise ValueError('invalid local X11 display')
+ return value
+
+def menu_socket_path():
+ return '/tmp/.X11-unix/X'+display_number()
 
 def emit(**fields):
  print('PD2_EVENT '+json.dumps(dict(event='x11_probe',phase='runtime',**fields),separators=(',',':')),flush=True)
 
-def socket_state(path=PATH):
+def socket_state(path=None):
+ if path is None:path=menu_socket_path()
  try:
   info=os.lstat(path)
   if not stat.S_ISSOCK(info.st_mode):return 'invalid',{}
@@ -42,7 +54,7 @@ def _auth_status():
     if length>1024 or len(data)-pos<length:return 'invalid',None
     fields.append(data[pos:pos+length]);pos+=length
    address,number,name,cookie=fields
-   if number==DISPLAY and name==AUTH_NAME and len(cookie)==16 and found is None:found=cookie
+   if number==display_number().encode('ascii') and name==AUTH_NAME and len(cookie)==16 and found is None:found=cookie
   return ('ready',found) if found is not None else ('missing',None)
  except FileNotFoundError:return 'missing',None
  except PermissionError:return 'denied',None
@@ -73,7 +85,7 @@ def check(endpoint,timeout=15,factory=socket.socket,cookie=None):
   return bytes(value)
  try:
   with factory(socket.AF_UNIX,socket.SOCK_STREAM) as client:
-   client.settimeout(remaining());client.connect(ENDPOINTS[endpoint]);step='reply'
+   client.settimeout(remaining());client.connect(endpoints()[endpoint]);step='reply'
    client.settimeout(remaining())
    # Byte order little endian; X11 11.0; use the private MIT cookie.
    if cookie is None or len(cookie)!=16:return 'auth_missing'
@@ -100,7 +112,7 @@ def main():
  auth_status,cookie=_auth_status();emit(check='auth',status=auth_status)
  if auth_status!='ready':return 1
  filesystem=False
- for endpoint in ENDPOINTS:
+ for endpoint in endpoints():
   start=time.monotonic();status=check(endpoint,cookie=cookie)
   emit(check=endpoint,status=status,duration_ms=int((time.monotonic()-start)*1000))
   if endpoint=='filesystem':filesystem=status=='ready'

@@ -5,6 +5,7 @@
   "projectdiablo2/storage-tools/storage_common.py",
   "projectdiablo2/storage-tools/storage_launcher.py",
   "projectdiablo2/storage-tools/storage_session.py",
+  "projectdiablo2/storage-tools/rocknix_session.py",
   "projectdiablo2/storage-tools/unshare_shim.py",
   "projectdiablo2/scripts/experimental_audio_storage.py",
   "projectdiablo2/scripts/present_renderer.py",

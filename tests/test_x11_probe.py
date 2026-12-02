@@ -21,7 +21,9 @@ class X11Tests(unittest.TestCase):
  def test_valid_fragmented_setup_and_fixed_endpoints(self):
   peer=FakeSocket();self.assertEqual(probe.check('filesystem',cookie=b'x'*16,factory=lambda *a:peer),'ready')
   self.assertEqual(peer.sent,struct.pack('<BBHHHHH',108,0,11,0,len(probe.AUTH_NAME),16,0)+probe.AUTH_NAME+b'\0'*((-len(probe.AUTH_NAME))%4)+b'x'*16)
-  self.assertEqual(set(probe.ENDPOINTS),{'filesystem','abstract'});self.assertTrue(probe.ENDPOINTS['abstract'].startswith('\0'))
+  self.assertEqual(set(probe.endpoints()),{'filesystem','abstract'});self.assertTrue(probe.endpoints()['abstract'].startswith('\0'))
+  with mock.patch.dict(probe.os.environ,{'PD2_X11_DISPLAY_NUMBER':'7'}):
+   self.assertEqual(probe.endpoints(),{'filesystem':'/tmp/.X11-unix/X7','abstract':'\0/tmp/.X11-unix/X7'})
  def test_full_advertised_body_consumed_without_vendor_output(self):
   peer=FakeSocket(struct.pack('<BBHHH',1,0,11,0,64)+(b'private-vendor-token'+bytes(256))[:256])
   self.assertEqual(probe.check('filesystem',cookie=b'x'*16,factory=lambda *a:peer),'ready');self.assertEqual(peer.reply,b'')
@@ -86,7 +88,7 @@ class X11Tests(unittest.TestCase):
       client.sendall(HEADER+bytes(32))
     finally:server.close()
    thread=threading.Thread(target=respond,daemon=True);thread.start()
-   with mock.patch.dict(probe.ENDPOINTS,filesystem=path):self.assertEqual(probe.check('filesystem',timeout=3,cookie=b'x'*16),'ready')
+   with mock.patch.object(probe,'menu_socket_path',return_value=path):self.assertEqual(probe.check('filesystem',timeout=3,cookie=b'x'*16),'ready')
    thread.join(3);self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
  @unittest.skipUnless(sys.platform.startswith('linux') and hasattr(os,'geteuid') and os.geteuid()==0,'Root Linux permission smoke')
  def test_real_root_socket_denied_then_group_access(self):
@@ -97,7 +99,7 @@ class X11Tests(unittest.TestCase):
   with tempfile.TemporaryDirectory(prefix='pd2-x11-perms-') as d:
    os.chown(d,0,user.pw_gid);os.chmod(d,0o750);path=str(pathlib.Path(d)/'sock')
    server=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);self.addCleanup(server.close);server.bind(path);server.listen(1);server.settimeout(5);os.chmod(path,0o700)
-   code="import sys;sys.path.insert(0,sys.argv[1]);import x11_probe as p;p.ENDPOINTS['filesystem']=sys.argv[2];print(p.check('filesystem',timeout=3,cookie=b'x'*16))"
+   code="import sys;sys.path.insert(0,sys.argv[1]);import x11_probe as p;p.menu_socket_path=lambda:sys.argv[2];print(p.check('filesystem',timeout=3,cookie=b'x'*16))"
    command=['runuser','-u','nobody','--','python3','-B','-c',code,str(SCRIPTS),path]
    before=subprocess.run(command,capture_output=True,text=True,timeout=5);self.assertEqual(before.returncode,0,before.stderr);self.assertEqual(before.stdout.strip(),'denied')
    os.chown(path,0,user.pw_gid);os.chmod(path,0o660)

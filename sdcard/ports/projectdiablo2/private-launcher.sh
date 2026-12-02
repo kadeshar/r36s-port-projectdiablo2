@@ -137,7 +137,7 @@ emit() {
  last_event_ms=$t
  printf 'PD2_EVENT {%s%s}\n' "$1" "$e"
 }
-emit "\"event\":\"phase\",\"phase\":\"preflight\",\"port_version\":\"1.7-test.1\",\"runtime_version\":\"8.0\""
+emit "\"event\":\"phase\",\"phase\":\"preflight\",\"port_version\":\"1.7-test.2\",\"runtime_version\":\"8.0\""
 error() { printf 'PD2_EVENT {"event":"runtime_error","phase":"preflight","reason":"%s"}\n' "$1"; exit 1; }
 XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
 if [[ -d /opt/system/Tools/PortMaster ]]; then controlfolder=/opt/system/Tools/PortMaster
@@ -146,7 +146,18 @@ elif [[ -f "$XDG_DATA_HOME/PortMaster/control.txt" ]]; then controlfolder="$XDG_
 elif [[ -f /userdata/system/.local/share/PortMaster/control.txt ]]; then controlfolder=/userdata/system/.local/share/PortMaster
 elif [[ -d /roms2/ports/PortMaster ]]; then controlfolder=/roms2/ports/PortMaster
 else controlfolder=/roms/ports/PortMaster; fi
-[[ -f "$controlfolder/control.txt" ]] || error portmaster_missing
+if [[ ! -f "$controlfolder/control.txt" ]]; then
+  message=$'Project Diablo 2: PortMaster is missing.\nOpen PortMaster from Tools and finish setup.\nThen launch Project Diablo 2 again.'
+  printf '%s\n' "$message" >&4
+  if [[ -z ${PD2_TESTING:-} ]]; then
+    # ROCKNIX's Sway session may hide messages written to a virtual terminal.
+    if ! command -v sdl2notify >/dev/null || ! timeout --kill-after=1 9 sdl2notify --center "$message" 255 255 255 7; then
+      fixed_message "$message"
+      sleep 7
+    fi
+  fi
+  error portmaster_missing
+fi
 if command -v knulli-version >/dev/null; then
   printf 'PD2_EVENT {"event":"portmaster_probe","phase":"preflight","status":"starting"}\n'
   timeout --kill-after=2 10 bash "$PD2_PORT/scripts/portmaster-knulli.sh" "$controlfolder" > "$PD2_RUN/portmaster.env"

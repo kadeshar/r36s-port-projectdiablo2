@@ -175,7 +175,11 @@ def write_verify_stamp(port, info, pins, wine_size):
                 pass
 
 
-def validated(port, trust_stamp=False, write_stamp=False, trust_fallback_full=False):
+def rocknix_launch(mode):
+    return mode == 'launch' and Path('/usr/bin/portmaster_sway_fullscreen.sh').is_file()
+
+
+def validated(port, trust_stamp=False, write_stamp=False, trust_fallback_full=False, validate_state=True):
     """Validate the storage payload and runtime artifacts.
 
     trust_stamp: accept a previously write-verified stamp (sizes only).
@@ -183,6 +187,7 @@ def validated(port, trust_stamp=False, write_stamp=False, trust_fallback_full=Fa
     instead of failing (used by in-session preflight; the session adapter
     fails closed because its launcher already validated the same launch).
     write_stamp: publish a fresh stamp after a full digest validation.
+    validate_state: prepare and validate the standard state image when it will be used.
     """
     port = no_links(Path(port).absolute())
     if port.name not in ('projectdiablo2', 'projectdiablo2-sd') or not port.is_dir():
@@ -193,18 +198,19 @@ def validated(port, trust_stamp=False, write_stamp=False, trust_fallback_full=Fa
             or info.get('state_file') != 'storage/state.ext4'):
         raise StorageError('Unsupported storage manifest')
     wine = regular(port / info['wine_file'])
-    ensure_state_image(port, info)
-    state = regular(port / info['state_file'])
     if type(info.get('wine_size')) is not int or wine.stat().st_size != info['wine_size']:
         raise StorageError('Read-only Wine image integrity failed')
     if type(info.get('state_bytes')) is not int or not 1024**3 <= info['state_bytes'] <= 8 * 1024**3:
         raise StorageError('Unsupported state image size')
-    if state.stat().st_size != info['state_bytes']:
-        raise StorageError('State image size mismatch; refusing to mount')
-    with state.open('rb') as stream:
-        stream.seek(1080)
-        if stream.read(2) != b'\x53\xef':
-            raise StorageError('State image is not an ext filesystem')
+    if validate_state:
+        ensure_state_image(port, info)
+        state = regular(port / info['state_file'])
+        if state.stat().st_size != info['state_bytes']:
+            raise StorageError('State image size mismatch; refusing to mount')
+        with state.open('rb') as stream:
+            stream.seek(1080)
+            if stream.read(2) != b'\x53\xef':
+                raise StorageError('State image is not an ext filesystem')
     manifest = json.loads(regular(port / 'runtime-manifest.json').read_text(encoding='utf-8'))
     artifacts = manifest.get('artifacts') if isinstance(manifest, dict) else None
     names = {'wine-8.0-x86.tar.xz', 'box86', 'weston_pkg_0.2.squashfs', 'vc_redist.x86.exe'}
@@ -287,4 +293,3 @@ def source_data(port):
         f"Diablo II game files not found. Place 'Diablo II' into '{port / 'gamedata'}' "
         f"or '{adjacent}' (must contain ProjectD2/Game.exe)"
     )
-

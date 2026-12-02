@@ -9,7 +9,7 @@ import sys
 import time
 import traceback
 
-from storage_common import StorageError, no_links, source_data, validated
+from storage_common import StorageError, no_links, rocknix_launch, source_data, validated
 
 
 def fixed_message(msg):
@@ -137,7 +137,8 @@ def launch(port, mode):
         try:
             # Every fresh launcher process performs full digest validation.
             # Only its child adapter may trust the resulting session stamp.
-            port, info, pins = validated(port, write_stamp=True)
+            state_options = {'validate_state': False} if rocknix_launch(mode) else {}
+            port, info, pins = validated(port, write_stamp=True, **state_options)
             if mode == 'check':
                 log("Full runtime integrity validation completed; stamp refreshed")
             else:

@@ -133,7 +133,7 @@ def _filter_options():
     port/filters follows in name order. A listing failure degrades to DEFAULT
     only and is reported with a closed enum event, never with a path.
     """
-    port = os.environ.get('PD2_PORT')
+    port = os.environ.get('PD2_FILTER_PORT') or os.environ.get('PD2_PORT')
     if not port:
         return []
     try:
@@ -202,6 +202,10 @@ class Menu:
         else:
             inherited_resolution = raw_res
         self.inherited_resolution = inherited_resolution
+        self.edition_resolutions = {
+            edition: value for edition in self.editions
+            if (value := os.environ.get('PD2_MENU_RES_' + edition.upper())) in RESOLUTIONS[1:]
+        }
         inherited_fps = os.environ.get('PD2_FPS', '0')
         self.inherited_fps_level = int(inherited_fps) if inherited_fps in ('0', '1', '2', '3', '4') else 0
         self.inherited_fps = self.inherited_fps_level > 0
@@ -254,6 +258,8 @@ class Menu:
             if self.is_vanilla and res not in ('640x480', '800x600'):
                 return '800x600' if self.edition == 'vanilla114' else '640x480'
             return res
+        if self.edition in self.edition_resolutions:
+            return self.edition_resolutions[self.edition]
         if self.inherited_resolution_explicit:
             return self.inherited_resolution
         if self.edition == 'vanilla114':
@@ -315,6 +321,9 @@ class Menu:
                 if self.row == 0:
                     delta = -1 if action == 'left' else 1
                     self.edition_index = (self.edition_index + delta) % len(self.editions)
+                    if self.edition_resolutions:
+                        self.resolution = 0
+                        self.resolution_changed = False
                     if self.resolution_changed and self.is_vanilla:
                         cur_val = self.current_resolution()
                         if cur_val not in ('640x480', '800x600'):
@@ -508,17 +517,18 @@ class Menu:
 
         if target_key in STICK_TARGETS:
             if kind == 3:  # EV_ABS
+                if code in (16, 17) or code in self.calib_axis_map:
+                    return
                 info = None
                 if pad is not None and hasattr(pad, 'axis_info'):
                     info = pad.axis_info(code)
 
                 if info is not None:
                     lo, hi = info[1], info[2]
-                    flat = max(16, info[4])
                     span = max(1, hi - lo)
                     center = (lo + hi) // 2
-                    push_thresh = max(40, int(span * 0.20))
-                    release_thresh = max(flat * 2, max(40, int(span * 0.10)))
+                    push_thresh = max(1, int(span * 0.20))
+                    release_thresh = max(1, min(push_thresh // 2, max(info[4], span // 10)))
                 else:
                     if value < 0:
                         center = 0
@@ -712,7 +722,7 @@ class KeyDecoder:
     """Ignore keys held on entry, release events and kernel autorepeat.
     Also handles Hat (EV_ABS 16/17) and analog stick (EV_ABS 0/1) directional input.
     """
-    def __init__(self, mapping, held=()):
+    def __init__(self, mapping, held=(), stick_ranges=None):
         self.mapping = mapping
         self.held = set(held)
         self.buffer = b''
@@ -720,6 +730,7 @@ class KeyDecoder:
         self.hat_y = 0
         self.stick_x = 0
         self.stick_y = 0
+        self.stick_ranges = stick_ranges or {}
         self.last_raw = []
 
     def feed(self, data):
@@ -740,6 +751,9 @@ class KeyDecoder:
                     if code in self.mapping:
                         actions.append(self.mapping[code])
             elif kind == 3:  # EV_ABS (Hat and Stick)
+                if code in self.stick_ranges:
+                    lo, hi = self.stick_ranges[code]
+                    value = ((value - lo) * 65535 // (hi - lo)) - 32768
                 if code == 16:  # ABS_HAT0X
                     new_dir = -1 if value < 0 else (1 if value > 0 else 0)
                     if new_dir != self.hat_x:
@@ -818,7 +832,8 @@ class Pad:
         device_paths = []
         try:
             import xbox_mapper as mapper
-            dev = mapper.choose_pad(mapper.physical_devices())
+            devices = mapper.rocknix_devices() if os.environ.get('PD2_ROCKNIX') == '1' else mapper.physical_devices()
+            dev = mapper.choose_pad(devices)
             if dev is not None:
                 device_paths = [dev[0]]
                 self.device_name = dev[1]
@@ -908,7 +923,13 @@ class Pad:
             return
         self.fds = open_fds
         self.fd = open_fds[0]
-        self.decoder = KeyDecoder(actions_map, all_held)
+        stick_ranges = {}
+        if os.environ.get('PD2_ROCKNIX') == '1':
+            for code in (0, 1):
+                info = self.axis_info(code)
+                if info:
+                    stick_ranges[code] = (info[1], info[2])
+        self.decoder = KeyDecoder(actions_map, all_held, stick_ranges)
 
     def actions(self):
         if not self.fds:
@@ -918,11 +939,14 @@ class Pad:
             self.decoder.last_raw = []
             return []
         all_actions = []
+        raw_events = []
         for fd in readable:
             data = os.read(fd, EVENT.size * 64)
             if not data:
                 raise OSError('controller disconnected')
             all_actions.extend(self.decoder.feed(data))
+            raw_events.extend(self.decoder.last_raw)
+        self.decoder.last_raw = raw_events
         return all_actions
 
     def raw_events(self):

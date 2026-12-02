@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import stat
@@ -96,7 +97,50 @@ def physical_devices(root='/sys/class/input'):
     return found
 
 
+def rocknix_devices():
+    """Read evdev capabilities directly; the firmware can expose button-only nodes."""
+    found = []
+    for path in sorted(Path('/dev/input').glob('event[0-9]*')):
+        if not re.fullmatch(r'event\d+', path.name):
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            try:
+                _, vid, pid, _ = struct.unpack('@4H', fcntl.ioctl(fd, evread(2, 8), bytes(8)))
+                name = fcntl.ioctl(fd, evread(6, 128), bytes(128)).split(b'\0', 1)[0].decode('utf-8', 'replace')
+                keys = int.from_bytes(fcntl.ioctl(fd, evread(0x21, 96), bytes(96)), 'little')
+                axes = 0
+                try:
+                    axes = int.from_bytes(fcntl.ioctl(fd, evread(0x23, 8), bytes(8)), 'little')
+                except OSError:
+                    pass
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+        if (vid, pid) == (VXBOX_VENDOR, VXBOX_PRODUCT) and name == VXBOX_NAME.decode('ascii'):
+            continue
+        if os.environ.get('PD2_ROCKNIX_INPUT_LOG') == '1' and (
+            bits_set(keys, 0x130, 0x131) or bits_set(axes, ABS_X, ABS_Y)
+        ):
+            print(f'ROCKNIX evdev {path.name}: {name!r} {vid:04x}:{pid:04x} '
+                  f'keys={keys:x} axes={axes:x}', flush=True)
+        if bits_set(keys, 0x130, 0x131, 0x133, 0x134) and (
+            bits_set(keys, 0x13a, 0x13b) or bits_set(keys, 0x2c0, 0x2c1)
+            or bits_set(axes, ABS_X, ABS_Y)
+        ):
+            found.append((str(path), name, vid, pid, keys, axes))
+    return found
+
+
+def available_pads():
+    if os.environ.get('PD2_ROCKNIX') == '1':
+        return rocknix_devices()
+    return physical_devices()
+
+
 PORTMASTER_PAD_IDS = {
+    (0x0001, 0x1188),  # R36S on ROCKNIX
     (0x484b, 0x1100),  # R36S / OGS / Powkiddy RGB10 MAX
     (0x484b, 0x1101),  # RG353V / RG353P / RG353M / RK3566
     (0x484b, 0x1000),  # Odroid Go Advance / RK2020
@@ -111,7 +155,7 @@ PORTMASTER_PAD_IDS = {
 PORTMASTER_PAD_NAMES = (
     'retrogame_joypad',
     'anbernic', 'odroidgo', 'gameforce', 'rk2020', 'trimui',
-    'rg351', 'rg353', 'rg552', 'rg35xx', 'deeplay', 'gkd', '8bitdo', 'playstation'
+    'rg351', 'rg353', 'rg552', 'rg35xx', 'r36s_gamepad', 'deeplay', 'gkd', '8bitdo', 'playstation'
 )
 
 PORTMASTER_BY_PATH = (
@@ -187,6 +231,14 @@ def choose_pad(devices, mode=None):
                         return match
         except Exception:
             pass
+
+    if os.environ.get('PD2_ROCKNIX') == '1':
+        # Keep a saved device match first, then prefer the built-in R36S.
+        known = next((dev for dev in devices if (dev[2], dev[3]) == (1, 0x1188)), None)
+        if known:
+            return known
+        if len(devices) == 1:
+            return devices[0]
 
     # 1. PortMaster by-path matches
     for bp in PORTMASTER_BY_PATH:
@@ -300,9 +352,19 @@ def build_keymap(keybits, absbits, name='', vid=0, pid=0, mode=None, custom_path
             custom_path = (Path(port) if port else Path(__file__).resolve().parents[1]) / 'config/custom_pad.json'
         custom = load_custom_config(custom_path)
         if custom is not None:
+            if os.environ.get('PD2_ROCKNIX') == '1':
+                keys, triggers, layout = custom
+                for label, candidates in (
+                    ('MODE', (0x13c, 0x2c4)), ('THUMBL', (0x13d, 0x2c2)), ('THUMBR', (0x13e, 0x2c3)),
+                ):
+                    if label not in keys.values():
+                        code = next((code for code in candidates if code not in keys and bits_set(keybits, code)), None)
+                        if code is not None:
+                            keys[code] = label
+                return keys, triggers, layout
             return custom
 
-    if mode == 'r36s':
+    if mode == 'r36s' and (vid, pid) != (0x0001, 0x1188):
         keys = {0x131: 'A', 0x130: 'B', 0x133: 'X', 0x134: 'Y',
                 0x136: 'TL', 0x137: 'TR',
                 0x220: 'UP', 0x221: 'DOWN', 0x222: 'LEFT', 0x223: 'RIGHT',
@@ -332,9 +394,11 @@ def build_keymap(keybits, absbits, name='', vid=0, pid=0, mode=None, custom_path
 
     name_lower = name.lower()
     is_deeplay = (
-        ('rg35xx' in name_lower or 'deeplay' in name_lower or (vid, pid) == (0x0001, 0x0001))
-        or (bits_set(keybits, 0x136, 0x137) and bits_set(keybits, 0x134, 0x135) and not bits_set(keybits, 0x2c0, 0x2c1))
-        or (bits_set(absbits, ABS_Z, ABS_RZ, ABS_RX, ABS_RY) and not bits_set(absbits, ABS_X, ABS_Y))
+        (vid, pid) != (0x0001, 0x1188) and (
+            'rg35xx' in name_lower or 'deeplay' in name_lower or (vid, pid) == (0x0001, 0x0001)
+            or (bits_set(keybits, 0x136, 0x137) and bits_set(keybits, 0x134, 0x135) and not bits_set(keybits, 0x2c0, 0x2c1))
+            or (bits_set(absbits, ABS_Z, ABS_RZ, ABS_RX, ABS_RY) and not bits_set(absbits, ABS_X, ABS_Y))
+        )
     )
 
     if is_deeplay:
@@ -426,7 +490,10 @@ def write_exact(fd, data):
 
 
 def create_virtual_xbox():
-    fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK)
+    path = '/dev/uinput'
+    if os.environ.get('PD2_ROCKNIX') == '1' and not os.path.exists(path):
+        path = '/dev/input/uinput'
+    fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
     try:
         for kind in (EV_KEY, EV_SYN, EV_ABS):
             fcntl.ioctl(fd, UI_SET_EVBIT, kind)
@@ -718,7 +785,7 @@ def main():
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     try:
-        pad = choose_pad(physical_devices())
+        pad = choose_pad(available_pads())
         if pad is None:
             probe_event('missing')
             return 1
@@ -736,6 +803,8 @@ def main():
             stick_axes = (ABS_X, ABS_Y, ABS_RX, ABS_RY) if bits_set(pad[5], ABS_RX, ABS_RY) else (ABS_X, ABS_Y, ABS_Z, ABS_RZ)
         ranges = {}
         for code in stick_axes:
+            if os.environ.get('PD2_ROCKNIX') == '1' and not bits_set(pad[5], code):
+                continue
             try:
                 _v, lo, hi, _fuzz, _flat, _resolution = axis_info(pfd, code)
                 if hi > lo:
@@ -766,6 +835,7 @@ def main():
                                        if initial_keys & (1 << code)))
         probe_event('ready')
         probe_event(layout, 'mapper_layout')
+        back_as_escape = os.environ.get('PD2_MAPPER_BACK_ESCAPE') == '1'
         if reversed_axes:
             probe_event('calibrated' if layout == 'manual' else 'knulli_r36s_left', 'pointer_axes')
 
@@ -802,6 +872,12 @@ def main():
                         observer.process(kind, code, value)
                     else:
                         if kind == EV_KEY:
+                            if back_as_escape and value == 1 and code not in held_physical and keys.get(code) == 'B':
+                                try:
+                                    from osk import tap_x11_key
+                                    tap_x11_key(0xff1b)  # XK_Escape
+                                except (OSError, ImportError, AttributeError, ValueError):
+                                    pass
                             if map_chord.press(code, value):
                                 status = map_hotkey_status(map_chord.native)
                                 if status != last_map_status:
